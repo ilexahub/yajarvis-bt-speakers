@@ -32,7 +32,8 @@ fn at(us: i64) {
 
 /// Не тест: под этим именем `tee` запускает «aplay». Открывается не сразу, начинает играть с запаса `-R`,
 /// играет в реальном времени и останавливается, если звук кончился. Файл `gone_<имя>` — колонка отключилась,
-/// `stuck_<имя>` — связь пропала, но Bluetooth об этом ещё не знает и просто не принимает звук.
+/// `stuck_<имя>` — связь пропала, но Bluetooth об этом ещё не знает и просто не принимает звук,
+/// `slow_<имя>` — открывается целую секунду, как только что подключённая.
 #[test]
 #[ignore]
 fn fake_aplay() {
@@ -46,6 +47,9 @@ fn fake_aplay() {
     let is = |state: &str| Path::new(&format!("{dir}/{state}_{name}")).exists();
     if is("gone") {
         std::process::exit(1);
+    }
+    if is("slow") {
+        sleep(Duration::from_millis(1000));
     }
     let mut log = fs::OpenOptions::new().append(true).create(true).open(format!("{dir}/{name}")).unwrap();
     let mut waiting: Vec<u32> = vec![];
@@ -110,6 +114,9 @@ impl Lab {
         let route = self.dir.join("outputs.json");
         let args = ["tee", route.to_str().unwrap(), MAIN, profile, "48000", "2", "S16_LE"];
         Command::new(bin).args(args).env("BT_SPEAKERS_APLAY", self.dir.join("aplay")).env("BT_SPEAKERS_REF", self.dir.join("ref")).stdin(Stdio::piped()).spawn().unwrap()
+    }
+    fn set(&self, state: &str, device: &str) {
+        fs::write(self.dir.join(format!("{state}_{}", device.replace(':', ""))), "").unwrap();
     }
     /// Когда прозвучали кадры: (время, номер кадра). Тишина не считается.
     fn heard(&self, device: &str) -> Vec<(i64, i64)> {
@@ -207,6 +214,88 @@ fn mode_and_delay_change_during_music() {
     // Режим выключили: остальные замолчали, а колонка, которую выбрало ядро, доиграла до конца.
     assert!(lab.heard("default").last().unwrap().1 < 220_000 && lab.heard(SECOND).last().unwrap().1 < 220_000);
     timeline(MAIN, &lab.heard(MAIN), 1..288_000);
+}
+
+/// Колонку только что подключили, и она открывается секунду. Ответ звучит позже, но с первого слова.
+#[test]
+fn slow_speaker_does_not_lose_the_beginning() {
+    let lab = Lab::new("slow");
+    lab.set("slow", MAIN);
+    let mut tee = lab.tee("a2dp");
+    let mut input = tee.stdin.take().unwrap();
+    // Ответ пришёл весь сразу, и он длиннее, чем мы храним.
+    input.write_all(&frames(0, 6 * 48_000)).unwrap();
+    drop(input);
+    assert!(tee.wait().unwrap().success());
+    let heard = lab.heard(MAIN);
+    eprintln!("колонка сыграла кадры {}…{}", heard[0].1, heard.last().unwrap().1);
+    assert!(heard[0].1 <= 960, "пропало {} мс начала", heard[0].1 / 48);
+    timeline(MAIN, &heard, 1..6 * 48_000);
+    assert!(lab.heard("default").is_empty(), "Станция вмешалась зря");
+}
+
+/// Колонка занята музыкой (ядро 0.11.7 открывает для ответа второй поток). Ответ целиком произносит Станция,
+/// а эхоподавление не получает звук, которого на колонке не было.
+#[test]
+fn busy_speaker_hands_the_answer_to_the_station() {
+    let lab = Lab::new("busy");
+    lab.set("gone", MAIN);
+    let socket = std::os::unix::net::UnixDatagram::bind(lab.dir.join("ref")).unwrap();
+    socket.set_nonblocking(true).unwrap();
+
+    let mut tee = lab.tee("a2dp");
+    let begin = now_us();
+    let mut input = tee.stdin.take().unwrap();
+    input.write_all(&frames(0, 3 * 48_000)).unwrap();
+    drop(input);
+    assert!(tee.wait().unwrap().success());
+    let heard = lab.heard("default");
+    let first = heard.first().expect("ответа не слышно нигде");
+    eprintln!("Станция начала через {} мс с кадра {}", (first.0 - begin) / 1000, first.1);
+    assert!(first.1 <= 960, "пропало {} мс начала", first.1 / 48);
+    assert!(first.0 - begin < 1_500_000);
+    timeline("default", &heard, 1..3 * 48_000);
+
+    // Щелчок через секунду после нажатия никому не нужен: молча пропускаем и не задерживаем ядро.
+    let mut tee = lab.tee("a2dp");
+    let begin = now_us();
+    let mut input = tee.stdin.take().unwrap();
+    input.write_all(&frames(500_000, 9_600)).unwrap();
+    drop(input);
+    tee.wait().unwrap();
+    let took = (now_us() - begin) / 1000;
+    assert!(took < 700, "щелчок задержал ядро на {took} мс");
+    assert!(lab.heard("default").iter().all(|(_, tag)| *tag < 500_000));
+
+    let mut buf = [0; 8192];
+    assert!(socket.recv(&mut buf).is_err(), "опорный звук ушёл, хотя колонка молчала");
+}
+
+/// Новое ядро складывает музыку, голос и щелчки в один поток: порции по 20 мс в темпе игры,
+/// между звуками тишина. Для нас это один непрерывный отрезок.
+#[test]
+fn one_long_stream_with_pauses_stays_whole() {
+    let lab = Lab::new("mixed");
+    lab.route(&[(MAIN, 0), ("default", 200)]);
+    let mut tee = lab.tee("a2dp");
+    let mut input = tee.stdin.take().unwrap();
+    let begin = now_us();
+    for k in 0..300u32 {
+        // Ядро присылает порцию не точно в срок, а с разбросом до 80 мс.
+        at(begin + i64::from(k) * 20_000 + i64::from(k * 7919 % 80) * 1000);
+        let sound = !(100..200).contains(&k);
+        let data = if sound { frames(k * 960, 960) } else { vec![0; 960 * 4] };
+        input.write_all(&data).unwrap();
+    }
+    drop(input);
+    assert!(tee.wait().unwrap().success());
+    for device in [MAIN, "default"] {
+        let heard = lab.heard(device);
+        let zero = |range: std::ops::Range<i64>| timeline(device, &heard, range);
+        let (before, after) = (zero(1..96_000), zero(192_001..288_000));
+        assert!((before - after).abs() < 8_000, "{device}: после паузы звук сдвинулся на {} мс", (after - before) / 1000);
+    }
+    together(&lab, &[(MAIN, 0), ("default", 200)], 1..96_000);
 }
 
 /// Эхоподавление Станции получает звук внешней колонки чуть раньше, чем его услышит микрофон.

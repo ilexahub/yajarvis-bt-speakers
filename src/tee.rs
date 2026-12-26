@@ -21,7 +21,7 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -63,6 +63,8 @@ const KEEP: Duration = Duration::from_secs(5);
 const LOST: Duration = Duration::from_millis(700);
 /// Обычно звук принимают сразу. Дольше — значит, связь пропадала.
 const STUCK: Duration = Duration::from_millis(300);
+/// После стольких отказов подряд ясно, что колонку в ближайшее время не отпустят.
+const REFUSALS: u32 = 3;
 /// Колонка вернулась, если играет без отставания уже столько. Станция замолкает.
 const FOUND: Duration = Duration::from_millis(1000);
 /// Расхождение, которое не слышно и поправлять не нужно.
@@ -111,17 +113,47 @@ struct Track {
     ended: bool,
 }
 
-#[derive(Default)]
 struct Shared {
+    born: Instant,
+    /// Хоть одно устройство открылось.
+    opened: AtomicBool,
+    /// Сколько раз открыть не удалось: колонка занята другим потоком или отключилась.
+    refusals: AtomicU32,
     track: Mutex<Track>,
     news: Condvar,
     /// Самая большая задержка среди колонок, мс.
     delay: AtomicU64,
-    /// Запаздывание Bluetooth, мс. 0 — опорный звук не нужен: играет динамик Станции, его ядро слышит само.
+    /// Запаздывание Bluetooth, мс.
     lag: AtomicU64,
+    /// Внешняя колонка сейчас звучит, а динамик Станции молчит: его ядро слышит само.
+    echo: AtomicBool,
 }
 
 impl Shared {
+    fn new() -> Self {
+        Self {
+            born: Instant::now(),
+            opened: AtomicBool::default(),
+            refusals: AtomicU32::default(),
+            track: Mutex::default(),
+            news: Condvar::default(),
+            delay: AtomicU64::default(),
+            lag: AtomicU64::default(),
+            echo: AtomicBool::default(),
+        }
+    }
+
+    /// Можно начинать: есть на чём играть. Иначе колонка, которая ещё открывается, пропустила бы начало фразы.
+    fn ready(&self) -> bool {
+        self.opened.load(Ordering::Relaxed) || self.born.elapsed() > LOST * 3
+    }
+
+    /// Нужные колонки так и не открылись: пора звать Станцию.
+    fn hopeless(&self) -> bool {
+        let tired = self.refusals.load(Ordering::Relaxed) >= REFUSALS || self.born.elapsed() > LOST * 2;
+        tired && !self.opened.load(Ordering::Relaxed)
+    }
+
     /// Номер последнего куска, который должен был прозвучать `late` назад или раньше.
     fn overdue(&self, late: Duration) -> Option<u64> {
         let late = late + Duration::from_millis(self.delay.load(Ordering::Relaxed));
@@ -181,7 +213,7 @@ impl Source {
 
 fn share(input: &mut impl Read, route: &str, main: &str, format: Format) {
     let source = Source::new();
-    let shared = Arc::new(Shared::default());
+    let shared = Arc::new(Shared::new());
     let (watch, path, main) = (shared.clone(), route.to_owned(), main.to_uppercase());
     let _ = thread::Builder::new().spawn(move || supervise(&watch, Path::new(&path), &main, format));
     if format.name == "S16_LE" && format.rate == 48_000 {
@@ -196,13 +228,14 @@ fn share(input: &mut impl Read, route: &str, main: &str, format: Format) {
     let mut buf = vec![0; 8 * 1024];
     loop {
         // Ждём, пока сыграет то, что уже прочитано.
-        while let Some(start) = run.get()
-            && (*start + length).saturating_duration_since(Instant::now()) > AHEAD
-        {
+        while run.get().map_or(length, |start| (*start + length).saturating_duration_since(Instant::now())) > AHEAD {
             if source.interrupted() {
                 return;
             }
-            thread::sleep(Duration::from_millis(20));
+            if shared.ready() {
+                let _ = run.set(Instant::now() + LEAD);
+            }
+            thread::sleep(Duration::from_millis(10));
         }
         let n = match input.read(&mut buf) {
             Ok(0) => break,
@@ -228,14 +261,22 @@ fn share(input: &mut impl Read, route: &str, main: &str, format: Format) {
             track.first += 1;
         }
         length += time;
-        if length >= ENOUGH {
+        if length >= ENOUGH && shared.ready() {
             let _ = run.set(now + LEAD);
         }
         drop(track);
         shared.news.notify_all();
     }
 
-    // Звук кончился. Если его не прервали, даём всем колонкам доиграть: пока мы здесь, ядро считает, что звук идёт.
+    // Звук кончился, а играть его ещё не на чем: ждём колонку или Станцию.
+    while run.get().is_none() && !shared.ready() {
+        // Запоздалый щелчок хуже, чем никакого.
+        if source.interrupted() || length < LOST && shared.hopeless() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Если его не прервали, даём всем колонкам доиграть: пока мы здесь, ядро считает, что звук идёт.
     let _ = run.set(Instant::now() + LEAD);
     shared.track().ended = true;
     shared.news.notify_all();
@@ -269,9 +310,10 @@ fn supervise(shared: &Arc<Shared>, path: &Path, main: &str, format: Format) {
         }
         // Динамик Станции, включённый на подмену, за живую колонку не считаем.
         let (overdue, asleep) = (shared.overdue(LOST), shared.overdue(LOST * 2));
+        let hopeless = rescue || shared.hopeless();
         let lost = |p: &Player| match p.next.load(Ordering::Relaxed) {
             // Ещё не играла: колонке нужно время проснуться.
-            0 => asleep.is_some(),
+            0 => hopeless || asleep.is_some(),
             next => overdue.is_some_and(|chunk| next <= chunk),
         };
         let asked = |device: &str| wanted.iter().any(|o| o.device == device);
@@ -281,8 +323,9 @@ fn supervise(shared: &Arc<Shared>, path: &Path, main: &str, format: Format) {
             rescue = false;
         }
 
-        let station = rescue || asked(STATION);
-        shared.lag.store(if station { 0 } else { lag.max(1) }, Ordering::Relaxed);
+        shared.lag.store(lag, Ordering::Relaxed);
+        let sounds = players.values().any(|p| p.next.load(Ordering::Relaxed) > 0 && !lost(p));
+        shared.echo.store(sounds && !rescue && !asked(STATION), Ordering::Relaxed);
         let base = wanted.iter().map(|o| o.delay).min().unwrap_or(0);
         let mut outputs = wanted.clone();
         if rescue && !asked(STATION) {
@@ -342,11 +385,10 @@ fn refer(shared: &Shared, format: Format) {
     // До какого момента приёмнику хватит отданного.
     let mut supplied: Option<Instant> = None;
     loop {
-        let Some((chunk, start)) = upcoming(shared, &mut next) else {
-            if shared.track().ended {
-                return;
-            }
-            continue;
+        let (chunk, start) = match upcoming(shared, &mut next) {
+            Upcoming::Sound(chunk, start) => (chunk, start),
+            Upcoming::Wait => continue,
+            Upcoming::End => return,
         };
         let lag = Duration::from_millis(shared.lag.load(Ordering::Relaxed));
         // Приёмник забирает звук в темпе игры, поэтому время задаёт отправка первой порции.
@@ -360,7 +402,8 @@ fn refer(shared: &Shared, format: Format) {
         }
         next += 1;
         let time = format.time(chunk.data.len());
-        if lag.is_zero() || at + time < Instant::now() {
+        // Звук, который не прозвучал, отправлять нельзя: он встал бы в очередь за настоящим и сдвинул его.
+        if !shared.echo.load(Ordering::Relaxed) || at + time < Instant::now() {
             continue;
         }
         supplied = Some(supplied.unwrap_or_else(Instant::now).max(Instant::now()) + time);
@@ -468,23 +511,28 @@ fn play(shared: &Shared, name: &str, format: Format, stop: &AtomicBool, delay: &
         // Открываем заранее, ещё до начала звука: на это уходит заметное время.
         let Some(open) = device.as_mut() else {
             match Device::open(name, format) {
-                Ok(opened) => (device, retry) = (Some(opened), Duration::from_millis(100)),
+                Ok(opened) => {
+                    (device, retry) = (Some(opened), Duration::from_millis(100));
+                    shared.opened.store(true, Ordering::Relaxed);
+                }
                 // Колонку ещё не отпустил прошлый поток или она отключилась.
                 Err(_) => {
+                    shared.refusals.fetch_add(1, Ordering::Relaxed);
                     thread::sleep(retry);
                     retry = (retry * 2).min(Duration::from_secs(2));
                 }
             }
             continue;
         };
-        let Some((chunk, start)) = upcoming(shared, &mut next) else {
-            if shared.track().ended {
-                return finish(device, format);
+        let (chunk, start) = match upcoming(shared, &mut next) {
+            Upcoming::Sound(chunk, start) => (chunk, start),
+            Upcoming::Wait => {
+                if open.round_off(format).is_err() {
+                    device = None;
+                }
+                continue;
             }
-            if open.round_off(format).is_err() {
-                device = None;
-            }
-            continue;
+            Upcoming::End => return finish(device, format),
         };
         let due = start + chunk.offset + Duration::from_millis(delay.load(Ordering::Relaxed));
         let ahead = due.saturating_duration_since(Instant::now());
@@ -503,28 +551,39 @@ fn play(shared: &Shared, name: &str, format: Format, stop: &AtomicBool, delay: &
     }
 }
 
-/// Следующий кусок и время начала его отрезка. None — пока нечего играть.
-fn upcoming(shared: &Shared, next: &mut u64) -> Option<(Arc<Chunk>, Instant)> {
+enum Upcoming {
+    /// Кусок и время начала его отрезка.
+    Sound(Arc<Chunk>, Instant),
+    /// Пока нечего играть или рано.
+    Wait,
+    /// Всё сыграно, и больше не будет.
+    End,
+}
+
+fn upcoming(shared: &Shared, next: &mut u64) -> Upcoming {
     let track = shared.track();
     *next = (*next).max(track.first);
     let index = (*next - track.first) as usize;
     if index >= track.chunks.len() {
-        if !track.ended {
-            drop(shared.news.wait_timeout(track, Duration::from_millis(50)));
+        if track.ended {
+            return Upcoming::End;
         }
-        return None;
+        drop(shared.news.wait_timeout(track, Duration::from_millis(50)));
+        return Upcoming::Wait;
     }
     let chunk = track.chunks[index].clone();
     if chunk.run.get().is_none() {
-        if chunk.begun.elapsed() >= PATIENCE {
+        if chunk.begun.elapsed() >= PATIENCE && shared.ready() {
             let _ = chunk.run.set(Instant::now() + LEAD);
         } else {
             drop(shared.news.wait_timeout(track, Duration::from_millis(10)));
-            return None;
+            return Upcoming::Wait;
         }
     }
-    let start = *chunk.run.get()?;
-    Some((chunk, start))
+    match chunk.run.get().copied() {
+        Some(start) => Upcoming::Sound(chunk, start),
+        None => Upcoming::Wait,
+    }
 }
 
 /// Отдать кусок так, чтобы он прозвучал в `due`: рано — добавить тишины, поздно — пропустить начало.

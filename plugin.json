@@ -1,8 +1,8 @@
 {
   "id": "bt-speakers",
   "name": "Bluetooth-колонки",
-  "version": "1.0.0",
-  "description": "Музыка и Джарвис на ваших Bluetooth-колонках: на одной, на нескольких сразу или вместе со Станцией.",
+  "version": "1.0.1",
+  "description": "Дополняет «Передачу»: Bluetooth-колонки голосом, несколько сразу или вместе со Станцией, громкость со Станции.",
   "homepage": "https://github.com/stxlvn/yajarvis-bt-speakers",
   "kind": "rust",
   "arch": "arm64",
