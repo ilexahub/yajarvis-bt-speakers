@@ -1,0 +1,664 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Плагин целиком: настоящий процесс, настоящий dbus-daemon и протокол ядра (api 2).
+//! BlueZ, BlueALSA и колонки здесь ненастоящие.
+#![cfg(target_os = "linux")]
+
+use jarvis_plugin_sdk::process::rpc::Peer;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::{Child, Command},
+};
+use zbus::{Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
+
+const SINK: &str = "0000110b-0000-1000-8000-00805f9b34fb";
+const SOURCE: &str = "0000110a-0000-1000-8000-00805f9b34fb";
+const JBL: &str = "AA:BB:CC:DD:EE:01";
+const SONY: &str = "AA:BB:CC:DD:EE:02";
+const MARSHALL: &str = "AA:BB:CC:DD:EE:03";
+const PHONE: &str = "AA:BB:CC:DD:EE:04";
+const GINZZU: &str = "AA:BB:CC:DD:EE:05";
+
+#[derive(Clone)]
+struct Fake {
+    mac: &'static str,
+    name: &'static str,
+    uuids: Vec<String>,
+    class: u32,
+    paired: bool,
+    trusted: bool,
+    audio: bool,
+    /// Включена и рядом.
+    on: bool,
+    /// Видна только во время поиска.
+    hidden: bool,
+    /// Сколько раз не ответит на вызов при сопряжении.
+    deaf: u8,
+    /// Ключ сохранён и переживёт отключение.
+    bonded: bool,
+    /// Не даёт сохранить ключ, и после отключения BlueZ считает её несопряжённой.
+    forgetful: bool,
+    /// Номер подключения и громкость в BlueALSA: после каждого подключения снова полная.
+    sequence: u32,
+    volume: u16,
+}
+
+const FULL: u16 = 0x7f7f;
+const STATION_CONF: &str = include_str!("20-bluealsa.conf");
+
+impl Fake {
+    fn new(mac: &'static str, name: &'static str, uuid: &str, class: u32, paired: bool) -> Self {
+        let uuids = if paired { vec![uuid.to_owned()] } else { vec![] };
+        Self { mac, name, uuids, class, paired, trusted: false, audio: false, on: true, hidden: !paired, deaf: 0, bonded: paired, forgetful: false, sequence: 0, volume: FULL }
+    }
+}
+
+fn dev_path(mac: &str) -> String {
+    format!("/org/bluez/hci0/dev_{}", mac.replace(':', "_"))
+}
+
+type World = Arc<Mutex<Vec<Fake>>>;
+type Objects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>>;
+
+fn own(v: Variant<'_>) -> OwnedVariant {
+    v.try_to_owned().unwrap()
+}
+fn path(p: &str) -> OwnedObjectPath {
+    ObjectPath::try_from(p).unwrap().into()
+}
+
+struct BluezObjects(World);
+#[zbus::interface(name = "org.freedesktop.DBus.ObjectManager")]
+impl BluezObjects {
+    fn get_managed_objects(&self) -> Objects {
+        let adapter = HashMap::from([("org.bluez.Adapter1".to_owned(), HashMap::from([("Powered".to_owned(), own(Variant::from(true)))]))]);
+        let mut all = HashMap::from([(path("/org/bluez/hci0"), adapter)]);
+        for d in self.0.lock().unwrap().iter().filter(|d| !d.hidden) {
+            let props = HashMap::from([
+                ("Address".to_owned(), own(Variant::from(d.mac))),
+                ("Name".to_owned(), own(Variant::from(d.name))),
+                ("Alias".to_owned(), own(Variant::from(d.name))),
+                ("Paired".to_owned(), own(Variant::from(d.paired))),
+                ("Trusted".to_owned(), own(Variant::from(d.trusted))),
+                ("Connected".to_owned(), own(Variant::from(d.audio))),
+                ("Class".to_owned(), own(Variant::from(d.class))),
+                ("RSSI".to_owned(), own(Variant::from(-50i16))),
+                ("UUIDs".to_owned(), own(Variant::from(d.uuids.clone()))),
+            ]);
+            all.insert(path(&dev_path(d.mac)), HashMap::from([("org.bluez.Device1".to_owned(), props)]));
+        }
+        all
+    }
+}
+
+struct AlsaObjects(World);
+#[zbus::interface(name = "org.freedesktop.DBus.ObjectManager")]
+impl AlsaObjects {
+    fn get_managed_objects(&self) -> Objects {
+        let world = self.0.lock().unwrap();
+        let active = world.iter().filter(|d| d.audio);
+        active
+            .map(|d| {
+                let p = format!("/org/bluealsa/hci0/dev_{}/a2dpsrc/sink", d.mac.replace(':', "_"));
+                let props = HashMap::from([
+                    ("Sequence".to_owned(), own(Variant::from(d.sequence))),
+                    ("Volume".to_owned(), own(Variant::from(d.volume))),
+                ]);
+                (path(&p), HashMap::from([("org.bluealsa.PCM1".to_owned(), props)]))
+            })
+            .collect()
+    }
+}
+
+struct Pcm(World, &'static str);
+#[zbus::interface(name = "org.bluealsa.PCM1")]
+impl Pcm {
+    #[zbus(property)]
+    fn volume(&self) -> u16 {
+        self.0.lock().unwrap().iter().find(|d| d.mac == self.1).unwrap().volume
+    }
+    #[zbus(property)]
+    fn set_volume(&self, value: u16) {
+        self.0.lock().unwrap().iter_mut().find(|d| d.mac == self.1).unwrap().volume = value;
+    }
+}
+
+struct Adapter(World, Arc<Mutex<bool>>);
+#[zbus::interface(name = "org.bluez.Adapter1")]
+impl Adapter {
+    fn set_discovery_filter(&self, filter: HashMap<String, OwnedVariant>) {
+        assert_eq!(*filter["Transport"], Variant::from("bredr"));
+    }
+    fn start_discovery(&self) {
+        self.0.lock().unwrap().iter_mut().filter(|d| d.on).for_each(|d| d.hidden = false);
+    }
+    fn stop_discovery(&self) {}
+    fn remove_device(&self, device: ObjectPath<'_>) {
+        let mut world = self.0.lock().unwrap();
+        let d = world.iter_mut().find(|d| dev_path(d.mac) == device.as_str()).unwrap();
+        (d.audio, d.paired, d.bonded, d.trusted, d.hidden) = (false, false, false, false, true);
+    }
+    #[zbus(property)]
+    fn powered(&self) -> bool {
+        true
+    }
+    #[zbus(property)]
+    fn set_powered(&self, _on: bool) {}
+    #[zbus(property)]
+    fn pairable(&self) -> bool {
+        *self.1.lock().unwrap()
+    }
+    #[zbus(property)]
+    fn set_pairable(&self, on: bool) {
+        *self.1.lock().unwrap() = on;
+    }
+}
+
+type AgentSlot = Arc<Mutex<Option<(String, String)>>>;
+struct Agents(AgentSlot);
+#[zbus::interface(name = "org.bluez.AgentManager1")]
+impl Agents {
+    fn register_agent(&self, #[zbus(header)] header: zbus::message::Header<'_>, agent: ObjectPath<'_>, capability: &str) {
+        assert_eq!(capability, "NoInputNoOutput");
+        *self.0.lock().unwrap() = Some((header.sender().unwrap().to_string(), agent.to_string()));
+    }
+    fn unregister_agent(&self, _agent: ObjectPath<'_>) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.bluez.Error")]
+enum BluezError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    ConnectionAttemptFailed(String),
+}
+
+struct Speaker {
+    world: World,
+    mac: &'static str,
+    agent: AgentSlot,
+    pairable: Arc<Mutex<bool>>,
+}
+impl Speaker {
+    fn edit<T>(&self, f: impl FnOnce(&mut Fake) -> T) -> T {
+        f(self.world.lock().unwrap().iter_mut().find(|d| d.mac == self.mac).unwrap())
+    }
+}
+#[zbus::interface(name = "org.bluez.Device1")]
+impl Speaker {
+    async fn pair(&self, #[zbus(connection)] conn: &Connection) -> Result<(), BluezError> {
+        // Так ответила настоящая Станция Мини 2: колонка видна в поиске, но не отвечает на вызов.
+        let silent = self.edit(|d| {
+            let silent = d.deaf > 0;
+            d.deaf = d.deaf.saturating_sub(1);
+            d.hidden |= silent;
+            silent
+        });
+        if silent {
+            return Err(BluezError::ConnectionAttemptFailed("Page Timeout".into()));
+        }
+        let (owner, agent) = self.agent.lock().unwrap().clone().expect("сопряжение без агента");
+        let ask = async |mac: &str| {
+            let body = (ObjectPath::try_from(dev_path(mac)).unwrap(), 123456u32);
+            conn.call_method(Some(owner.as_str()), agent.as_str(), Some("org.bluez.Agent1"), "RequestConfirmation", &body).await
+        };
+        assert!(ask(PHONE).await.is_err(), "агент пустил чужое устройство");
+        ask(self.mac).await.expect("агент отказал выбранной колонке");
+        // Ядро в режиме «Передача» выключает Pairable, и тогда ключ живёт только до отключения.
+        let kept = *self.pairable.lock().unwrap();
+        self.edit(|d| {
+            d.paired = true;
+            d.bonded = kept && !d.forgetful;
+            d.uuids = vec![SINK.to_owned()];
+        });
+        Ok(())
+    }
+    fn cancel_pairing(&self) {}
+    fn connect(&self) -> zbus::fdo::Result<()> {
+        self.edit(|d| {
+            let was = d.audio;
+            d.audio = d.on && (d.paired || d.trusted);
+            if d.audio && !was {
+                (d.sequence, d.volume) = (d.sequence + 1, FULL);
+            }
+            d.paired |= d.audio;
+            if d.audio { Ok(()) } else { Err(zbus::fdo::Error::Failed("br-connection-page-timeout".into())) }
+        })
+    }
+    fn connect_profile(&self, uuid: &str) -> zbus::fdo::Result<()> {
+        assert_eq!(uuid, SINK);
+        self.connect()
+    }
+    async fn disconnect(&self) {
+        // Настоящий BlueZ отвечает только через 2 секунды (DISCONNECT_TIMER), а ядро столько не ждёт.
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        self.edit(|d| {
+            d.audio = false;
+            d.paired &= d.bonded;
+        });
+    }
+    #[zbus(property)]
+    fn trusted(&self) -> bool {
+        self.edit(|d| d.trusted)
+    }
+    #[zbus(property)]
+    fn set_trusted(&self, on: bool) {
+        self.edit(|d| d.trusted = on);
+    }
+}
+
+struct Lab {
+    dir: PathBuf,
+    world: World,
+    said: Arc<Mutex<Vec<String>>>,
+    plugin: Peer,
+    alsa: Option<Child>,
+    pairable: Arc<Mutex<bool>>,
+    _keep: (Child, Child, Connection),
+}
+
+impl Lab {
+    async fn start(source: bool) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("bt-speakers-{}-{number}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("20-bluealsa.conf"), STATION_CONF).unwrap();
+        let mut bus = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address"])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let address = BufReader::new(bus.stdout.take().unwrap()).lines().next_line().await.unwrap().unwrap();
+
+        let world: World = Arc::new(Mutex::new(vec![
+            Fake::new(JBL, "JBL Flip 5", SINK, 0x240414, true),
+            Fake::new(SONY, "SONY SRS-XB13", SINK, 0x240414, true),
+            Fake::new(MARSHALL, "Marshall Emberton", SINK, 0x240414, false),
+            Fake::new(PHONE, "Мой телефон", SOURCE, 0x5a020c, true),
+            Fake::new(GINZZU, "Ginzzu-204", SINK, 0x240484, false),
+        ]));
+        let agent = AgentSlot::default();
+        let pairable = Arc::new(Mutex::new(false));
+        let mut mock = zbus::connection::Builder::address(address.as_str())
+            .name("org.bluez")
+            .name("org.bluealsa")
+            .serve_at("/", BluezObjects(world.clone()))
+            .serve_at("/org/bluealsa", AlsaObjects(world.clone()))
+            .serve_at("/org/bluez", Agents(agent.clone()))
+            .serve_at("/org/bluez/hci0", Adapter(world.clone(), pairable.clone()));
+        for mac in [JBL, SONY, MARSHALL, PHONE, GINZZU] {
+            mock = mock.serve_at(dev_path(mac), Speaker { world: world.clone(), mac, agent: agent.clone(), pairable: pairable.clone() });
+            let pcm = format!("/org/bluealsa/hci0/dev_{}/a2dpsrc/sink", mac.replace(':', "_"));
+            mock = mock.serve_at(pcm, Pcm(world.clone(), mac));
+        }
+        let mock = mock.build().await.unwrap();
+
+        let alsa = Some(fake_bluealsa(&dir, source));
+        let amixer = dir.join("amixer");
+        let script = format!("#!/bin/sh\n[ \"$*\" = \"-c 0 sget Master\" ] && cat {}\n", dir.join("master").display());
+        std::fs::write(&amixer, script).unwrap();
+        std::fs::set_permissions(&amixer, std::fs::Permissions::from_mode(0o755)).unwrap();
+        station_volume(&dir, 100);
+        let bin = std::env::var("BT_SPEAKERS_BIN").unwrap_or(env!("CARGO_BIN_EXE_bt-speakers").into());
+        let mut child = Command::new(bin)
+            .current_dir(&dir)
+            .env_clear()
+            .env("DBUS_SYSTEM_BUS_ADDRESS", &address)
+            .env("BT_SPEAKERS_AMIXER", &amixer)
+            .env("BT_SPEAKERS_ALSA_CONF", dir.join("20-bluealsa.conf"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let said = Arc::new(Mutex::new(vec![]));
+        let log = said.clone();
+        let plugin = Peer::open(
+            child.stdout.take().unwrap(),
+            child.stdin.take().unwrap(),
+            Box::new(move |_, method, params| {
+                assert_eq!(method, "say");
+                log.lock().unwrap().push(params["text"].as_str().unwrap().to_owned());
+                Box::pin(async { Ok(Value::Null) })
+            }),
+        );
+        let init = plugin.call("init", json!({"api": 2, "settings": {}, "info": {}}), Duration::from_secs(5)).await.unwrap();
+        // Правила ядра для инструментов: плоский вид, без вложенного "function".
+        assert_eq!(init["tools"][0]["type"], "function");
+        assert_eq!(init["tools"][0]["name"], "bluetooth_speaker");
+        assert!(init["tools"][0]["parameters"].is_object());
+        Self { dir, world, said, plugin, alsa, pairable, _keep: (bus, child, mock) }
+    }
+
+    async fn command(&self, text: &str) -> Value {
+        // Дольше ядро не ждёт.
+        self.plugin.call("command", json!(text), Duration::from_secs(2)).await.expect(text)
+    }
+    async fn tool(&self, args: Value) -> String {
+        let params = json!({"name": "bluetooth_speaker", "arguments": args});
+        self.plugin.call("tool", params, Duration::from_secs(15)).await.unwrap().as_str().unwrap().to_owned()
+    }
+    async fn panel(&self, action: &str, step: &str, value: &str) -> Value {
+        let params = json!({"action": action, "step": step, "value": value});
+        self.plugin.call("panel.action", params, Duration::from_secs(21)).await.unwrap()
+    }
+    async fn heard(&self) -> String {
+        for _ in 0..400 {
+            if let Some(text) = self.said.lock().unwrap().pop() {
+                return text;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("плагин ничего не сказал");
+    }
+    fn playing(&self) -> Vec<&'static str> {
+        self.world.lock().unwrap().iter().filter(|d| d.audio).map(|d| d.mac).collect()
+    }
+    /// Дождаться громкости колонки в процентах от полной.
+    async fn sounds_at(&self, index: usize, percent: u16) {
+        let level = (percent * 127 + 50) / 100;
+        for _ in 0..40 {
+            if self.world.lock().unwrap()[index].volume == level << 8 | level {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("громкость {:#x}, а нужно {percent}%", self.world.lock().unwrap()[index].volume);
+    }
+    fn target(&self) -> Value {
+        serde_json::from_slice::<Value>(&std::fs::read(self.dir.join("state.json")).unwrap()).unwrap()["targets"][0].clone()
+    }
+    fn alsa_conf(&self) -> String {
+        std::fs::read_to_string(self.dir.join("20-bluealsa.conf")).unwrap()
+    }
+    /// Дождаться, пока раздача пойдёт ровно на эти устройства с такими задержками.
+    async fn shared(&self, want: &[(&str, u64)]) {
+        let mut now = Value::Null;
+        for _ in 0..150 {
+            now = std::fs::read(self.dir.join("outputs.json")).map_or(Value::Null, |raw| serde_json::from_slice(&raw).unwrap());
+            let list = now["outputs"].as_array().cloned().unwrap_or_default();
+            if list.len() == want.len() && want.iter().all(|(d, ms)| list.contains(&json!({"device": d, "delay": ms}))) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("раздача {now}, а нужна {want:?}");
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        drop(self.alsa.take());
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// «Тише», кнопка или ползунок: ядро двигает регулятор Master.
+fn station_volume(dir: &Path, percent: u8) {
+    let text = format!("Simple mixer control 'Master',0\n  Mono:\n  Front Left: Playback 1 [{percent}%] [-22.80dB]\n");
+    std::fs::write(dir.join("master.tmp"), text).unwrap();
+    std::fs::rename(dir.join("master.tmp"), dir.join("master")).unwrap();
+}
+
+/// Процесс с именем и аргументами, с которыми ядро запускает BlueALSA в каждом из режимов.
+fn fake_bluealsa(dir: &Path, source: bool) -> Child {
+    let exe = dir.join("bluealsad");
+    std::fs::write(&exe, "#!/bin/sh\nwhile :; do sleep 1; done\n").unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let profile = if source { "a2dp-source" } else { "a2dp-sink" };
+    Command::new(exe).args(["-p", profile, "--sbc-quality=high", "-S"]).kill_on_drop(true).spawn().unwrap()
+}
+
+#[tokio::test]
+async fn works_like_on_the_station() {
+    // Режим приёма: объясняем, что включить, и ничего не трогаем.
+    let lab = Lab::start(false).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(lab.alsa_conf(), STATION_CONF);
+    let answer = lab.command("подключи колонку jbl flip 5").await;
+    assert!(answer.as_str().unwrap().contains("Передача"), "{answer}");
+    assert!(lab.panel("connect", "", "").await["message"].as_str().unwrap().contains("Передача"));
+    assert!(lab.playing().is_empty());
+    drop(lab);
+
+    let lab = Lab::start(true).await;
+    assert_eq!(lab.command("какая колонка подключена").await, "Внешняя колонка не подключена. Знакомые: JBL Flip 5, SONY SRS-XB13.");
+
+    // Чужие фразы остаются ядру и другим плагинам.
+    for text in ["включи блютуз", "отключи колонку", "подключись к телефону", "какая погода"] {
+        assert_eq!(lab.command(text).await, Value::Null, "{text}");
+    }
+    assert_eq!(lab.command("подключи блютуз колонку и включи джаз").await, json!({"passthrough": true}));
+
+    // Голос: ответ сразу, результат позже.
+    assert_eq!(lab.command("подключи колонку джей би эл флип пять").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    assert_eq!(lab.playing(), [JBL]);
+    assert_eq!(lab.target(), JBL);
+    assert!(lab.world.lock().unwrap()[0].trusted);
+
+    // Колонка повторяет громкость Станции, но свои кнопки колонки не перебивает.
+    station_volume(&lab.dir, 45);
+    lab.sounds_at(0, 45).await;
+    lab.world.lock().unwrap()[0].volume = 0x1010;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(lab.world.lock().unwrap()[0].volume, 0x1010);
+    station_volume(&lab.dir, 30);
+    lab.sounds_at(0, 30).await;
+
+    // Беззвучный режим — дело ядра, даже когда колонка подключена.
+    assert_eq!(lab.command("отключи звук колонки").await, Value::Null);
+    assert_eq!(lab.command("отключи звук на блютуз колонке").await, json!({"passthrough": true}));
+    assert_eq!(lab.playing(), [JBL]);
+
+    // Переключение: прежняя колонка отключается, иначе ядро осталось бы на ней.
+    assert_eq!(lab.tool(json!({"action": "connect", "name": "Sony"})).await, "Звук идёт на колонку SONY SRS-XB13.");
+    assert_eq!(lab.playing(), [SONY]);
+    lab.sounds_at(1, 30).await;
+    assert_eq!(lab.tool(json!({"action": "status"})).await, "Подключена колонка SONY SRS-XB13.");
+
+    // Новая колонка: поиск, сопряжение своим агентом, подключение. На первый вызов она не ответила.
+    lab.world.lock().unwrap()[2].deaf = 1;
+    assert_eq!(lab.tool(json!({"action": "connect", "name": "маршал"})).await, "Звук идёт на колонку Marshall Emberton.");
+    assert_eq!(lab.playing(), [MARSHALL]);
+
+    // Сопряжение сохранилось: иначе панель не покажет колонку в списке, а ядро не подключит её само.
+    assert!(lab.world.lock().unwrap()[2].bonded, "ключ не сохранён");
+    assert!(!*lab.pairable.lock().unwrap(), "Станция осталась открытой для сопряжения");
+
+    // Колонка видна, но занята телефоном: две попытки и подсказка. Звук остаётся на прежней.
+    lab.world.lock().unwrap()[4].deaf = 2;
+    assert!(lab.command("подключи колонку гинзу двести четыре").await.as_str().unwrap().starts_with("Ищу рядом"));
+    let text = lab.heard().await;
+    assert!(text.contains("Ginzzu-204 не отвечает") && text.contains("телефону"), "{text}");
+    assert_eq!(lab.world.lock().unwrap()[4].deaf, 0);
+    assert!(!*lab.pairable.lock().unwrap(), "Станция осталась открытой для сопряжения");
+    assert_eq!(lab.playing(), [MARSHALL]);
+
+    // Освободилась: сопрягается, а после отключения остаётся знакомой, хотя ключ не сохранён.
+    lab.world.lock().unwrap()[4].forgetful = true;
+    assert_eq!(lab.tool(json!({"action": "connect", "name": "Ginzzu GM-204"})).await, "Звук идёт на колонку Ginzzu-204.");
+    assert_eq!(lab.playing(), [GINZZU]);
+    assert_eq!(lab.command("отключи колонку").await, "Отключаю Ginzzu-204.");
+    assert_eq!(lab.heard().await, "Отключил Ginzzu-204. Звук снова на Станции.");
+    assert!(!lab.world.lock().unwrap()[4].paired);
+    assert!(lab.tool(json!({"action": "status"})).await.contains("Ginzzu-204"));
+    assert_eq!(lab.command("подключи колонку гинзу").await, "Подключаю Ginzzu-204.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку Ginzzu-204.");
+    // Обрыв: возвращается сама.
+    {
+        let mut world = lab.world.lock().unwrap();
+        (world[4].audio, world[4].paired) = (false, false);
+    }
+    let started = tokio::time::Instant::now();
+    while lab.playing().is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(45), "Ginzzu не вернулась");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(lab.playing(), [GINZZU]);
+
+    // Своё название из настроек.
+    let names = json!({"auto_connect": true, "follow_volume": false, "names": [{"phrase": "Кухня", "device": "aa-bb-cc-dd-ee-01"}]});
+    lab.plugin.call("configure", names.clone(), Duration::from_secs(5)).await.unwrap();
+    assert_eq!(lab.command("переключись на колонку кухня").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    // Повтор громкости выключили на ходу: колонка не остаётся тихой. Включили: снова как у Станции.
+    lab.sounds_at(0, 100).await;
+    let mut names = names;
+    names["follow_volume"] = json!(true);
+    lab.plugin.call("configure", names, Duration::from_secs(5)).await.unwrap();
+    lab.sounds_at(0, 30).await;
+
+    // Обрыв: колонка вернулась в сеть, плагин подключает её сам и молча.
+    lab.world.lock().unwrap()[0].audio = false;
+    let started = tokio::time::Instant::now();
+    while lab.playing().is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(45), "колонка не вернулась");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(lab.playing(), [JBL]);
+    assert!(lab.said.lock().unwrap().is_empty());
+    // После обрыва BlueALSA начала с полной громкости.
+    lab.sounds_at(0, 30).await;
+
+    // «Отключи» действует насовсем.
+    assert_eq!(lab.command("отключи колонку").await, "Отключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Отключил JBL Flip 5. Звук снова на Станции.");
+    assert_eq!(lab.target(), Value::Null);
+    assert_eq!(lab.command("отключи блютуз колонку").await, "Внешняя колонка и так не подключена.");
+    tokio::time::sleep(Duration::from_secs(22)).await;
+    assert!(lab.playing().is_empty(), "фоновая проверка вернула отключённую колонку");
+
+    // Выключенная колонка: понятная ошибка вместо тишины.
+    lab.world.lock().unwrap()[1].on = false;
+    assert_eq!(lab.command("подключи колонку сони").await, "Подключаю SONY SRS-XB13.");
+    assert!(lab.command("подключи колонку jbl").await.as_str().unwrap().contains("ещё занимаюсь"));
+    assert!(lab.heard().await.contains("SONY SRS-XB13 не отвечает"));
+
+    assert!(lab.command("найди блютуз колонки").await.as_str().unwrap().starts_with("Ищу"));
+    let found = lab.heard().await;
+    assert!(found.contains("JBL Flip 5") && found.contains("Marshall Emberton") && !found.contains("Телефон"), "{found}");
+
+    // Карточка в панели: список без телефона, затем выбор.
+    let reply = lab.panel("connect", "", "").await;
+    let options = reply["prompt"]["options"].as_array().unwrap();
+    assert_eq!(options.len(), 4, "{reply}");
+    assert!(options.iter().all(|o| o["value"] != PHONE));
+    let step = reply["prompt"]["step"].as_str().unwrap();
+    assert_eq!(lab.panel("connect", step, JBL).await["message"], "Звук идёт на колонку JBL Flip 5.");
+    lab.sounds_at(0, 30).await;
+    assert_eq!(lab.panel("disconnect", "", "").await["message"], "Отключил JBL Flip 5. Звук снова на Станции.");
+
+    // Удаление плагина возвращает колонке полную громкость.
+    assert_eq!(lab.panel("connect", step, JBL).await["message"], "Звук идёт на колонку JBL Flip 5.");
+    lab.sounds_at(0, 30).await;
+    lab.plugin.call("uninstall", Value::Null, Duration::from_secs(5)).await.unwrap();
+    lab.sounds_at(0, 100).await;
+}
+
+/// Режимы: со Станцией, группа, обратно. Настройка ALSA подменяется настоящим монтированием,
+/// поэтому тест нужно запускать в своём пространстве имён: `unshare -Urm`.
+#[tokio::test]
+async fn plays_on_several_speakers() {
+    let lab = Lab::start(true).await;
+    if !std::fs::read_to_string("/proc/self/uid_map").unwrap().trim_start().starts_with("0 ") || unsafe { libc::geteuid() } != 0 {
+        eprintln!("пропущен: нужны права на монтирование (unshare -Urm)");
+        return;
+    }
+    assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    // Одна колонка тоже играет через раздачу, чтобы при её пропаже музыка перешла на Станцию.
+    assert!(lab.alsa_conf().contains(" tee "));
+    lab.shared(&[(JBL, 0)]).await;
+
+    // Станция и колонка.
+    let text = lab.tool(json!({"action": "mode", "mode": "speaker_and_station"})).await;
+    assert_eq!(text, "Режим «Станция и Bluetooth-колонка». Звук идёт на колонку JBL Flip 5 и Станцию.");
+    lab.shared(&[("default", 200), (JBL, 0)]).await;
+    let conf = lab.alsa_conf();
+    assert!(conf.contains("pcm.bluealsa_direct {") && conf.contains(" tee "), "{conf}");
+    assert_eq!(
+        lab.tool(json!({"action": "status"})).await,
+        "Режим «Станция и Bluetooth-колонка». Звук идёт на колонку JBL Flip 5 и Станцию."
+    );
+
+    // Задержки из настроек применяются на ходу.
+    let settings = |mode: &str| {
+        let names = json!([{"phrase": "", "device": "JBL Flip 5", "delay": 30}, {"phrase": "—"}]);
+        json!({"mode": mode, "station_delay": 260, "names": names})
+    };
+    lab.plugin.call("configure", settings("Станция и Bluetooth-колонка"), Duration::from_secs(5)).await.unwrap();
+    lab.shared(&[("default", 260), (JBL, 30)]).await;
+
+    // Группа: подключаются все знакомые колонки, телефон не трогаем.
+    assert_eq!(lab.command("режим группа колонок").await, "Включаю режим «Группа Bluetooth-колонок».");
+    assert_eq!(lab.heard().await, "Режим «Группа Bluetooth-колонок». Звук идёт на колонки JBL Flip 5, SONY SRS-XB13.");
+    assert_eq!(lab.playing(), [JBL, SONY]);
+    lab.shared(&[(JBL, 30), (SONY, 0)]).await;
+
+    // Новая колонка входит в группу, прежние не отключаются. Громкость у всех одна.
+    assert!(lab.command("добавь колонку маршал").await.as_str().unwrap().starts_with("Ищу рядом"));
+    assert_eq!(lab.heard().await, "Звук идёт на колонки JBL Flip 5, Marshall Emberton, SONY SRS-XB13.");
+    station_volume(&lab.dir, 40);
+    for index in [0, 1, 2] {
+        lab.sounds_at(index, 40).await;
+    }
+    lab.shared(&[(JBL, 30), (SONY, 0), (MARSHALL, 0)]).await;
+
+    // Убрать одну; остальные играют. Выпавшая возвращается сама.
+    assert_eq!(lab.command("убери колонку сони").await, "Отключаю SONY SRS-XB13.");
+    assert_eq!(lab.heard().await, "Отключил SONY SRS-XB13. Звук идёт на колонки JBL Flip 5, Marshall Emberton.");
+    lab.world.lock().unwrap()[2].audio = false;
+    let started = tokio::time::Instant::now();
+    while lab.playing() != [JBL, MARSHALL] {
+        assert!(started.elapsed() < Duration::from_secs(45), "колонка не вернулась в группу");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // Список колонок в панели: отключить, забыть.
+    let list = lab.panel("speakers", "", "").await;
+    assert_eq!(list["prompt"]["options"].as_array().unwrap().len(), 3, "{list}");
+    assert!(list.to_string().contains("Marshall Emberton · играет"), "{list}");
+    let card = lab.panel("speakers", "manage", MARSHALL).await;
+    assert_eq!(card["prompt"]["options"][0]["label"], "Отключить", "{card}");
+    let forget = card["prompt"]["options"][1]["value"].as_str().unwrap();
+    assert!(lab.panel("speakers", "do", forget).await["message"].as_str().unwrap().starts_with("Забыл Marshall Emberton."));
+    assert_eq!(lab.playing(), [JBL]);
+    let card = lab.panel("speakers", "manage", SONY).await;
+    assert_eq!(card["prompt"]["options"][0]["label"], "Добавить в группу", "{card}");
+    let add = card["prompt"]["options"][0]["value"].as_str().unwrap();
+    assert_eq!(lab.panel("speakers", "do", add).await["message"], "Звук идёт на колонки JBL Flip 5, SONY SRS-XB13.");
+
+    // В настройках выбрали одну колонку: лишняя отключается.
+    lab.plugin.call("configure", settings("Только Bluetooth-колонка"), Duration::from_secs(5)).await.unwrap();
+    for _ in 0..100 {
+        if lab.playing() == [JBL] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(lab.playing(), [JBL]);
+    lab.shared(&[(JBL, 30)]).await;
+
+    // Удаление плагина возвращает всё на место.
+    assert!(lab.tool(json!({"action": "mode", "mode": "group_and_station"})).await.contains("и Станцию"));
+    assert_ne!(lab.alsa_conf(), STATION_CONF);
+    lab.plugin.call("uninstall", Value::Null, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(lab.alsa_conf(), STATION_CONF);
+}

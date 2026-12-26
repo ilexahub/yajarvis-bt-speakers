@@ -1,0 +1,764 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Плагин YaJarvis: внешние Bluetooth-колонки голосом, через ассистента и из карточки в панели.
+//! Звук выводит само ядро: в режиме «Передача» оно подхватывает подключённую колонку за несколько секунд.
+
+mod alsa;
+mod bt;
+mod names;
+mod tee;
+mod volume;
+
+use bt::{Bt, Device, Mode};
+use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json, process};
+use names::{Phrase, Pick, pick};
+use serde::{Deserialize, Serialize};
+use std::{
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{sync::oneshot, time::timeout};
+
+const STATE: &str = "state.json";
+const SCAN: Duration = Duration::from_secs(11);
+/// Панель ждёт ответа 21 секунду.
+const PANEL: Duration = Duration::from_secs(18);
+const BUSY: &str = "Я ещё занимаюсь прошлой колонкой. Повторите через полминуты.";
+const NEED_SOURCE: &str = "Сначала включите передачу звука. В панели Джарвиса откройте настройки, раздел «Сеть», \
+    и выберите для Bluetooth режим «Передача». Это нужно сделать один раз.";
+
+/// На чём играть. Ядро выводит звук на одну колонку, на все остальные — `tee`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Play {
+    group: bool,
+    station: bool,
+}
+
+impl Play {
+    /// Названия совпадают с вариантами настройки `mode` в plugin.json.
+    const ALL: [(&str, Self); 4] = [
+        ("Только Bluetooth-колонка", Self { group: false, station: false }),
+        ("Станция и Bluetooth-колонка", Self { group: false, station: true }),
+        ("Группа Bluetooth-колонок", Self { group: true, station: false }),
+        ("Группа и Станция", Self { group: true, station: true }),
+    ];
+    /// Те же режимы для ассистента.
+    const TOOL: [&str; 4] = ["speaker", "speaker_and_station", "group", "group_and_station"];
+
+    fn title(self) -> &'static str {
+        Self::ALL.iter().find(|(_, p)| *p == self).map_or("", |(t, _)| t)
+    }
+
+    fn several(self) -> bool {
+        self.group || self.station
+    }
+
+    fn place(self, list: &[Device]) -> String {
+        let noun = if list.len() > 1 { "колонки" } else { "колонку" };
+        format!("{noun} {}{}", titles(list), if self.station { " и Станцию" } else { "" })
+    }
+}
+
+/// Строка таблицы «Свои названия» в настройках.
+struct Named {
+    phrase: String,
+    /// Имя в Bluetooth или MAC.
+    device: String,
+    delay: u64,
+}
+
+#[derive(Default)]
+struct Settings {
+    auto_connect: bool,
+    follow_volume: bool,
+    station_delay: u64,
+    names: Vec<Named>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct State {
+    /// Колонки, которые надо возвращать. Пусто после «отключи колонку».
+    targets: Vec<String>,
+    group: bool,
+    station: bool,
+    /// Режим, который в последний раз пришёл из настроек. Голосовой действует, пока там не выберут другой.
+    chosen: String,
+}
+
+impl State {
+    fn load() -> Self {
+        let raw = std::fs::read(STATE).unwrap_or_default();
+        let mut state: Self = serde_json::from_slice(&raw).unwrap_or_default();
+        state.targets = state.targets.iter().filter_map(|m| bt::clean_mac(m)).collect();
+        state
+    }
+}
+
+impl Settings {
+    fn read(raw: &Map<String, Value>) -> Self {
+        let names = raw.get("names").and_then(Value::as_array).into_iter().flatten();
+        Self {
+            auto_connect: raw.get("auto_connect").and_then(Value::as_bool).unwrap_or(true),
+            follow_volume: raw.get("follow_volume").and_then(Value::as_bool).unwrap_or(true),
+            station_delay: raw.get("station_delay").and_then(Value::as_f64).map_or(tee::LAG, |v| v as u64),
+            names: names
+                .map(|row| Named {
+                    phrase: names::norm(row["phrase"].as_str().unwrap_or("")),
+                    device: row["device"].as_str().unwrap_or("").trim().to_owned(),
+                    delay: row["delay"].as_f64().unwrap_or(0.0) as u64,
+                })
+                .filter(|row| !row.device.is_empty())
+                .collect(),
+        }
+    }
+}
+
+struct App {
+    host: process::HostLink,
+    settings: RwLock<Settings>,
+    state: Mutex<State>,
+    /// Растёт при каждой перемене настроек или режима: пора пересчитать, куда раздавать звук.
+    version: AtomicU64,
+    busy: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Записать целиком: читатель не увидит половину файла.
+fn save(path: &str, value: &Value) -> std::io::Result<()> {
+    let tmp = format!("{path}.tmp");
+    std::fs::write(&tmp, value.to_string())?;
+    std::fs::rename(tmp, path)
+}
+
+/// Колонки для выбора в карточке плагина.
+fn options(list: &[Device]) -> Vec<Value> {
+    let label = |d: &Device| {
+        let note = if d.connected { " · играет" } else if d.known() { " · знакомая" } else { "" };
+        json!({"value": d.mac, "label": format!("{}{note}", d.title())})
+    };
+    list.iter().take(100).map(label).collect()
+}
+
+fn titles(list: &[Device]) -> String {
+    list.iter().take(5).map(Device::title).collect::<Vec<_>>().join(", ")
+}
+
+impl App {
+    fn state(&self) -> State {
+        self.state.lock().unwrap().clone()
+    }
+
+    fn play(&self) -> Play {
+        let state = self.state.lock().unwrap();
+        Play { group: state.group, station: state.station }
+    }
+
+    fn remember(&self, change: impl FnOnce(&mut State)) {
+        let mut state = self.state.lock().unwrap();
+        change(&mut state);
+        let saved = save(STATE, &json!(*state));
+        drop(state);
+        self.version.fetch_add(1, Ordering::Relaxed);
+        if let Err(e) = saved {
+            eprintln!("bt-speakers: {STATE}: {e}");
+        }
+    }
+
+    async fn say(&self, text: &str) {
+        if let Err(e) = self.host.call("say", json!({"text": text}), Duration::from_secs(5)).await {
+            eprintln!("bt-speakers: say: {e}");
+        }
+    }
+
+    /// Найти колонку по сказанному: сначала свои названия, потом похожее имя.
+    fn choose(&self, spoken: &str, list: &[Device]) -> Pick<Device> {
+        let settings = self.settings.read().unwrap();
+        let said = names::norm(spoken);
+        let real = settings.names.iter().find(|n| !said.is_empty() && n.phrase == said).map_or(spoken, |n| &n.device);
+        if let Some(mac) = bt::clean_mac(real) {
+            return list.iter().find(|d| d.mac == mac).map_or(Pick::None, |d| Pick::One(d.clone()));
+        }
+        if let Some(device) = list.iter().find(|d| d.name == real) {
+            return Pick::One(device.clone());
+        }
+        pick(real, list, |d| d.title())
+    }
+
+    /// Выполнить долгую работу в фоне. Если она не уложилась в `wait`, вернуть `later`,
+    /// а результат потом произнести: у ядра жёсткие таймауты на команды и инструменты.
+    async fn run<F>(self: &Arc<Self>, wait: Duration, later: String, work: F) -> Result<String, String>
+    where
+        F: Future<Output = Result<String, String>> + Send + 'static,
+    {
+        let guard = self.busy.clone().try_lock_owned().map_err(|_| BUSY)?;
+        let (tx, rx) = oneshot::channel();
+        let app = self.clone();
+        tokio::spawn(async move {
+            let result = work.await;
+            drop(guard);
+            if let Err(Ok(text) | Err(text)) = tx.send(result) {
+                app.say(&text).await;
+            }
+        });
+        match timeout(wait, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("Не получилось выполнить команду.".into()),
+            Err(_) => Ok(later),
+        }
+    }
+
+    async fn attach(&self, bt: &Bt, device: &Device) -> Result<String, String> {
+        let play = self.play();
+        // До подключения: увидев колонку, ядро сразу начнёт на неё играть.
+        let _ = alsa::enable().await;
+        bt.connect(device, play.group).await?;
+        self.remember(|s| {
+            s.targets.retain(|m| play.group && *m != device.mac);
+            s.targets.push(device.mac.clone());
+        });
+        let list = if play.group { bt.active().await? } else { vec![device.clone()] };
+        Ok(format!("Звук идёт на {}.", play.place(&list)))
+    }
+
+    /// Сменить режим. В группу собираем все знакомые колонки, которые ответили.
+    async fn switch(self: &Arc<Self>, play: Play, wait: Duration) -> Result<String, String> {
+        if bt::mode() != Mode::Source {
+            return Err(NEED_SOURCE.into());
+        }
+        if play.several() {
+            alsa::enable().await?;
+        }
+        let app = self.clone();
+        let work = async move {
+            app.remember(|s| (s.group, s.station) = (play.group, play.station));
+            let bt = Bt::open().await?;
+            let mut active = bt.active().await?;
+            let mut silent = vec![];
+            if play.group {
+                for device in bt.known().await? {
+                    if active.iter().any(|d| d.mac == device.mac) {
+                        continue;
+                    }
+                    if bt.connect(&device, true).await.is_ok() { active.push(device) } else { silent.push(device) }
+                }
+            } else if active.len() > 1 {
+                let main = app.state().targets.iter().find_map(|m| active.iter().position(|d| d.mac == *m)).unwrap_or(0);
+                let main = active.swap_remove(main);
+                for device in &active {
+                    bt.disconnect(device).await?;
+                }
+                active = vec![main];
+            }
+            let mut text = format!("Режим «{}». ", play.title());
+            if active.is_empty() {
+                text += "Теперь подключите колонку.";
+            } else {
+                app.remember(|s| s.targets = active.iter().map(|d| d.mac.clone()).collect());
+                text += &format!("Звук идёт на {}.", play.place(&active));
+            }
+            if !silent.is_empty() {
+                text += &format!(" Не ответили: {}.", titles(&silent));
+            }
+            Ok(text)
+        };
+        self.run(wait, format!("Включаю режим «{}».", play.title()), work).await
+    }
+
+    /// Подключить по имени. Пустое имя: последняя или единственная знакомая колонка.
+    /// `add`: играть вместе с уже подключёнными.
+    async fn connect(self: &Arc<Self>, name: &str, add: bool, wait: Duration) -> Result<String, String> {
+        match bt::mode() {
+            Mode::Source => {}
+            Mode::Sink => return Err(NEED_SOURCE.into()),
+            Mode::Off => return Err("На Станции не запущена передача звука по Bluetooth.".into()),
+        }
+        if add && !self.play().group {
+            alsa::enable().await?;
+            self.remember(|s| s.group = true);
+        }
+        let known = Bt::open().await?.known().await?;
+        let choice = if name.is_empty() {
+            let last = self.state().targets.first().cloned();
+            match (known.iter().find(|d| Some(&d.mac) == last.as_ref()), known.as_slice()) {
+                (Some(d), _) | (None, [d]) => Pick::One(d.clone()),
+                (None, []) => return Err("Знакомых колонок пока нет. Включите на колонке режим сопряжения и скажите: найди колонки рядом.".into()),
+                _ => Pick::Many(known),
+            }
+        } else {
+            self.choose(name, &known)
+        };
+        let app = self.clone();
+        match choice {
+            Pick::One(device) => {
+                let later = format!("Подключаю {}.", device.title());
+                self.run(wait, later, async move { app.attach(&Bt::open().await?, &device).await }).await
+            }
+            Pick::Many(list) => Err(format!("Уточните, какую колонку подключить: {}.", titles(&list))),
+            Pick::None => {
+                let (later, name) = (format!("Ищу рядом колонку {name}. Включите на ней режим сопряжения."), name.to_owned());
+                self.run(wait, later, async move {
+                    let bt = Bt::open().await?;
+                    let found = bt.discover(SCAN, |list| matches!(app.choose(&name, list), Pick::One(_))).await?;
+                    match app.choose(&name, &found) {
+                        Pick::One(device) => app.attach(&bt, &device).await,
+                        Pick::Many(list) => Err(format!("Рядом несколько похожих колонок: {}. Уточните название.", titles(&list))),
+                        Pick::None if found.is_empty() => Err(format!("Не нашёл колонку {name}. Проверьте, что на ней включён режим сопряжения.")),
+                        Pick::None => Err(format!("Не нашёл колонку {name}. Рядом есть: {}.", titles(&found))),
+                    }
+                })
+                .await
+            }
+        }
+    }
+
+    async fn search(self: &Arc<Self>, wait: Duration) -> Result<String, String> {
+        self.run(wait, "Ищу колонки рядом, это займёт секунд десять.".into(), async {
+            let found = Bt::open().await?.discover(SCAN, |_| false).await?;
+            Ok(if found.is_empty() {
+                "Колонок рядом не нашёл. Включите на колонке режим сопряжения и повторите.".into()
+            } else {
+                format!("Нашёл: {}. Скажите «подключи колонку» и название.", titles(&found))
+            })
+        })
+        .await
+    }
+
+    /// Отключить названную колонку или все. None: ни одна колонка не подключена.
+    async fn disconnect(self: &Arc<Self>, name: &str, wait: Duration) -> Result<Option<String>, String> {
+        let mut active = Bt::open().await?.active().await?;
+        if active.is_empty() {
+            return Ok(None);
+        }
+        let mut rest = vec![];
+        if active.len() > 1 && !name.is_empty() {
+            let device = match self.choose(name, &active) {
+                Pick::One(device) => device,
+                Pick::Many(list) => return Err(format!("Уточните, какую колонку отключить: {}.", titles(&list))),
+                Pick::None => return Err(format!("Колонка {name} не подключена. Сейчас играют: {}.", titles(&active))),
+            };
+            (active, rest) = active.into_iter().partition(|d| d.mac == device.mac);
+        }
+        let (app, later) = (self.clone(), format!("Отключаю {}.", titles(&active)));
+        let work = async move {
+            // Забываем до отключения, чтобы фоновая проверка не вернула колонку обратно.
+            app.remember(|s| s.targets.retain(|m| rest.iter().any(|d| d.mac == *m)));
+            let bt = Bt::open().await?;
+            for device in &active {
+                bt.disconnect(device).await?;
+            }
+            let place = if rest.is_empty() { "снова на Станции".into() } else { format!("идёт на {}", app.play().place(&rest)) };
+            Ok(format!("Отключил {}. Звук {place}.", titles(&active)))
+        };
+        self.run(wait, later, work).await.map(Some)
+    }
+
+    async fn status(&self) -> Result<String, String> {
+        let bt = Bt::open().await?;
+        let active = bt.active().await?;
+        let play = self.play();
+        if !active.is_empty() {
+            return Ok(match play.several() {
+                true => format!("Режим «{}». Звук идёт на {}.", play.title(), play.place(&active)),
+                false => format!("Подключена колонка {}.", titles(&active)),
+            });
+        }
+        let known = bt.known().await?;
+        Ok(match (bt::mode(), known.is_empty()) {
+            (Mode::Source, true) => "Внешняя колонка не подключена. Знакомых колонок пока нет.".into(),
+            (Mode::Source, false) => format!("Внешняя колонка не подключена. Знакомые: {}.", titles(&known)),
+            _ => format!("Внешняя колонка не подключена. {NEED_SOURCE}"),
+        })
+    }
+
+    /// Ядро ждёт ответа 2 секунды, а промолчавшую команду разбирает само: «отключи блютуз колонку»
+    /// для него значит «выключи Bluetooth». Поэтому на свои фразы отвечаем всегда и вовремя.
+    async fn command(self: &Arc<Self>, text: &str) -> Value {
+        let ours = match names::parse(text) {
+            None => return Value::Null,
+            Some(Phrase::Connect { noun, .. }) => noun,
+            Some(Phrase::Disconnect { sure, .. }) => sure,
+            Some(_) => true,
+        };
+        match timeout(Duration::from_millis(1700), self.answer(text)).await {
+            Ok(value) => value,
+            Err(_) if ours => json!("Bluetooth Станции не отвечает. Повторите чуть позже."),
+            Err(_) => Value::Null,
+        }
+    }
+
+    async fn answer(self: &Arc<Self>, text: &str) -> Value {
+        // Ошибку произносим сами: если отдать её ядру, фразу «подключи блютуз колонку» оно поймёт
+        // как «включи сопряжение с телефоном».
+        let answer = |r: Result<String, String>| json!(r.unwrap_or_else(|e| e));
+        match names::parse(text) {
+            None => Value::Null,
+            Some(Phrase::Model) => json!({"passthrough": true}),
+            Some(Phrase::Search) => answer(self.search(Duration::ZERO).await),
+            Some(Phrase::Status) => answer(self.status().await),
+            Some(Phrase::Play { group, station }) => {
+                let play = Play { group, station: station.unwrap_or(self.play().station) };
+                answer(self.switch(play, Duration::ZERO).await)
+            }
+            Some(Phrase::Connect { name, noun: true, add }) => answer(self.connect(&name, add, Duration::ZERO).await),
+            // «Подключись к джей би эл»: отвечаем, только если такая колонка действительно есть.
+            Some(Phrase::Connect { name, .. }) => {
+                let known = async { Bt::open().await?.known().await }.await.unwrap_or_default();
+                match self.choose(&name, &known) {
+                    Pick::None => Value::Null,
+                    _ => answer(self.connect(&name, false, Duration::ZERO).await),
+                }
+            }
+            Some(Phrase::Disconnect { name, sure }) => match self.disconnect(&name, Duration::ZERO).await {
+                Ok(Some(text)) => json!(text),
+                Ok(None) if !sure => Value::Null,
+                Ok(None) => json!("Внешняя колонка и так не подключена."),
+                Err(e) => json!(e),
+            },
+        }
+    }
+
+    async fn tool(self: &Arc<Self>, args: &Value) -> Result<Value, String> {
+        let name = args["name"].as_str().unwrap_or("").trim();
+        // Ядро ждёт инструмент 15 секунд.
+        let wait = Duration::from_secs(13);
+        match args["action"].as_str().unwrap_or("") {
+            "status" => self.status().await,
+            "search" => self.search(wait).await,
+            "connect" => self.connect(name, false, wait).await,
+            "add" => self.connect(name, true, wait).await,
+            "mode" => {
+                let index = Play::TOOL.iter().position(|m| args["mode"] == *m).ok_or("Нужен режим")?;
+                self.switch(Play::ALL[index].1, wait).await
+            }
+            "disconnect" => Ok(self.disconnect(name, wait).await?.unwrap_or("Внешняя колонка и так не подключена.".into())),
+            other => Err(format!("Неизвестное действие: {other}")),
+        }
+        .map(Value::from)
+    }
+
+    async fn panel(self: &Arc<Self>, request: &Value) -> Result<Value, String> {
+        let text = |r: Result<String, String>| json!({"message": r.unwrap_or_else(|e| e)});
+        let value = request["value"].as_str().unwrap_or("");
+        match (request["action"].as_str().unwrap_or(""), request["step"].as_str().unwrap_or("")) {
+            ("status", _) => Ok(text(self.status().await)),
+            ("disconnect", _) => {
+                let done = self.disconnect("", PANEL).await;
+                Ok(text(done.map(|t| t.unwrap_or("Внешняя колонка не подключена.".into()))))
+            }
+            ("speakers", "") => {
+                let known = async { Bt::open().await?.known().await }.await;
+                Ok(match known {
+                    Err(e) => json!({"message": e}),
+                    Ok(list) if list.is_empty() => json!({"message": "Знакомых колонок пока нет. Нажмите «Подключить колонку»."}),
+                    Ok(list) => json!({"prompt": {"step": "manage", "type": "select", "label": "Знакомые колонки", "options": options(&list)}}),
+                })
+            }
+            ("speakers", "manage") => {
+                let bt = Bt::open().await?;
+                let device = bt.known().await?.into_iter().find(|d| d.mac == value).ok_or("Колонка уже не в списке. Откройте его заново.")?;
+                let playing = bt.outputs().await.is_ok_and(|list| list.contains(&device.mac));
+                let (action, label) = match (playing, self.play().group) {
+                    (true, _) => ("off", "Отключить"),
+                    (false, true) => ("on", "Добавить в группу"),
+                    (false, false) => ("on", "Подключить"),
+                };
+                let choices = [(action, label), ("forget", "Забыть колонку")];
+                let choices = choices.map(|(a, l)| json!({"value": format!("{a} {}", device.mac), "label": l}));
+                Ok(json!({"prompt": {"step": "do", "type": "select", "label": device.title(), "options": choices}}))
+            }
+            ("speakers", "do") => {
+                let (action, mac) = value.split_once(' ').ok_or("Действие не выбрано")?;
+                let done = match action {
+                    "on" => self.connect(mac, false, PANEL).await,
+                    "off" => self.disconnect(mac, PANEL).await.map(|t| t.unwrap_or("Колонка и так не подключена.".into())),
+                    "forget" => self.forget(mac.to_owned()).await,
+                    _ => Err("Неизвестное действие".into()),
+                };
+                Ok(text(done))
+            }
+            ("connect", "") => {
+                if bt::mode() != Mode::Source {
+                    return Ok(json!({"message": NEED_SOURCE}));
+                }
+                let Ok(_guard) = self.busy.try_lock() else { return Ok(json!({"message": BUSY})) };
+                let found = async { Bt::open().await?.discover(SCAN, |_| false).await }.await;
+                match found {
+                    Err(e) => Ok(json!({"message": e})),
+                    Ok(list) if list.is_empty() => {
+                        Ok(json!({"message": "Колонок рядом не нашлось. Включите на колонке режим сопряжения и повторите."}))
+                    }
+                    Ok(list) => {
+                        Ok(json!({"prompt": {"step": "pick", "type": "select", "label": "Какую колонку подключить?", "options": options(&list)}}))
+                    }
+                }
+            }
+            ("connect", "pick") => {
+                let mac = bt::clean_mac(value).ok_or("Колонка не выбрана")?;
+                let app = self.clone();
+                let work = async move {
+                    let bt = Bt::open().await?;
+                    let device = bt.devices().await?.into_iter().find(|d| d.mac == mac).ok_or("Колонка уже недоступна. Повторите поиск.")?;
+                    app.attach(&bt, &device).await
+                };
+                Ok(text(self.run(PANEL, "Подключение продолжается, результат скажу голосом.".into(), work).await))
+            }
+            _ => Err("Неизвестное действие".into()),
+        }
+    }
+
+    async fn forget(self: &Arc<Self>, mac: String) -> Result<String, String> {
+        let app = self.clone();
+        self.run(PANEL, "Забываю колонку.".into(), async move {
+            let bt = Bt::open().await?;
+            let device = bt.known().await?.into_iter().find(|d| d.mac == mac).ok_or("Этой колонки уже нет в списке.")?;
+            app.remember(|s| s.targets.retain(|m| *m != mac));
+            bt.forget(&device).await?;
+            Ok(format!("Забыл {}. Чтобы вернуть её, включите на ней режим сопряжения.", device.title()))
+        })
+        .await
+    }
+
+    /// Возвращает колонки после перезагрузки Станции или обрыва. Не ищет и не сопрягает:
+    /// в фоне трогаем только те колонки, которые уже подключал человек.
+    async fn keep(self: Arc<Self>) {
+        const START: u64 = 20;
+        let mut pause = START;
+        loop {
+            tokio::time::sleep(Duration::from_secs(pause)).await;
+            let state = self.state();
+            if state.targets.is_empty() || !self.settings.read().unwrap().auto_connect || bt::mode() != Mode::Source {
+                pause = START;
+                continue;
+            }
+            let Ok(_guard) = self.busy.try_lock() else { continue };
+            let attempt = async {
+                let bt = Bt::open().await?;
+                let playing = bt.outputs().await?;
+                if !state.group && !playing.is_empty() {
+                    return Ok(());
+                }
+                let mut result = Ok(());
+                let known = bt.known().await?;
+                for mac in state.targets.iter().filter(|m| !playing.contains(m)) {
+                    let device = known.iter().find(|d| d.mac == *mac).ok_or("колонка больше не сопряжена")?;
+                    result = result.and(bt.link(device).await);
+                }
+                result
+            };
+            // Выключенную колонку зовём всё реже: каждый вызов на секунды занимает общую с Wi-Fi антенну.
+            pause = if Result::<(), String>::is_ok(&attempt.await) { START } else { (pause * 2).min(300) };
+        }
+    }
+}
+
+impl App {
+    /// В настройках выбрали другой режим.
+    fn choose_mode(self: &Arc<Self>, settings: &Map<String, Value>) {
+        let chosen = settings.get("mode").and_then(Value::as_str).unwrap_or("");
+        let Some((title, play)) = Play::ALL.into_iter().find(|(t, _)| *t == chosen) else { return };
+        if self.state().chosen == title {
+            return;
+        }
+        self.remember(|s| s.chosen = title.into());
+        if self.play() == play {
+            return;
+        }
+        let app = self.clone();
+        tokio::spawn(async move {
+            // Прошлое подключение могло ещё не закончиться.
+            for _ in 0..30 {
+                match app.switch(play, Duration::from_secs(120)).await {
+                    Err(e) if e == BUSY => tokio::time::sleep(Duration::from_secs(2)).await,
+                    Err(e) => return app.say(&e).await,
+                    Ok(_) => return,
+                }
+            }
+        });
+    }
+
+    /// Повторяет громкость Станции на внешней колонке. Пишем только при переменах, поэтому
+    /// громкость, выставленную кнопками самой колонки, не сбиваем.
+    async fn follow(self: Arc<Self>) {
+        let mut link: Option<Bt> = None;
+        let mut done: Option<(Vec<(String, u32)>, u8)> = None;
+        let mut shared = None;
+        let (mut tick, mut source) = (0u32, false);
+        loop {
+            tokio::time::sleep(Duration::from_millis(if done.is_some() { 500 } else { 1000 })).await;
+            let bt = match link.take() {
+                Some(bt) => bt,
+                None => match Bt::open().await {
+                    Ok(bt) => bt,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        continue;
+                    }
+                },
+            };
+            // При ошибке соединение не возвращаем: в следующий раз откроется новое.
+            let Ok(links) = bt.links().await else {
+                done = None;
+                continue;
+            };
+            let bt = link.insert(bt);
+            if tick % 5 == 0 {
+                source = bt::mode() == Mode::Source;
+            }
+            tick = tick.wrapping_add(1);
+            let now = Some((links.clone(), source, self.version.load(Ordering::Relaxed)));
+            if now != shared {
+                self.share(bt, &links, source).await;
+                shared = now;
+            }
+            if links.is_empty() {
+                done = None;
+                continue;
+            }
+            // Повтор выключен: возвращаем полную громкость, иначе колонка осталась бы тихой.
+            let follow = self.settings.read().unwrap().follow_volume;
+            let Some(level) = (if follow { volume::station().await } else { Some(100) }) else { continue };
+            let now = Some((links, level));
+            if now == done {
+                continue;
+            }
+            match bt.set_volume(level).await {
+                Ok(()) => done = now,
+                Err(e) => {
+                    eprintln!("bt-speakers: громкость: {e}");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+        }
+    }
+
+    /// Сказать `tee`, куда раздавать звук. Через него играет и единственная колонка: если она пропадёт,
+    /// музыку подхватит Станция.
+    async fn share(&self, bt: &Bt, links: &[(String, u32)], source: bool) {
+        let play = self.play();
+        if source {
+            // Не вышло — одна колонка играет, как без плагина.
+            let _ = alsa::enable().await;
+        } else {
+            alsa::disable().await;
+        }
+        if !source || links.is_empty() {
+            let _ = std::fs::remove_file(alsa::ROUTE);
+            return;
+        }
+        let devices = bt.devices().await.unwrap_or_default();
+        let settings = self.settings.read().unwrap();
+        let mut outputs = vec![];
+        if play.station {
+            outputs.push(tee::Output { device: tee::STATION.into(), delay: settings.station_delay });
+        }
+        // Без группы колонка одна, но её сдвиг нужен, чтобы подстроить под неё Станцию.
+        if play.group || links.len() == 1 {
+            outputs.extend(links.iter().map(|(mac, _)| {
+                let name = devices.iter().find(|d| d.mac == *mac).map(Device::title).unwrap_or_default();
+                let same = |n: &&Named| bt::clean_mac(&n.device).map_or(n.device == name, |m| m == *mac);
+                tee::Output { device: mac.clone(), delay: settings.names.iter().find(same).map_or(0, |n| n.delay) }
+            }));
+        }
+        if let Err(e) = save(alsa::ROUTE, &json!(tee::Route { lag: settings.station_delay, pid: std::process::id(), outputs })) {
+            eprintln!("bt-speakers: {}: {e}", alsa::ROUTE);
+        }
+    }
+
+    /// Перед удалением плагина: вернуть Станции её настройку, а колонкам полную громкость.
+    async fn release(&self) {
+        self.remember(|s| (s.group, s.station) = (false, false));
+        let _ = std::fs::remove_file(alsa::ROUTE);
+        alsa::disable().await;
+        self.settings.write().unwrap().follow_volume = false;
+        if let Ok(bt) = Bt::open().await {
+            let _ = bt.set_volume(100).await;
+        }
+    }
+}
+
+struct Speakers(Arc<App>);
+
+impl Plugin for Speakers {
+    fn tools(&self) -> Vec<Value> {
+        vec![json!({
+            "type": "function",
+            "name": "bluetooth_speaker",
+            "description": "Внешние Bluetooth-колонки, на которые эта Станция выводит звук: поиск рядом, подключение, \
+                отключение, состояние и режим (одна колонка, вместе со Станцией, группа колонок). Громкость внешней колонки повторяет громкость Станции: чтобы её изменить, \
+                меняй громкость Станции. Не для подключения телефона к Станции и не для других Станций в доме.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "search", "connect", "add", "disconnect", "mode"],
+                        "description": "status — что подключено и какие колонки знакомы; search — найти рядом; connect — подключить или переключиться; add — добавить колонку к уже играющим; disconnect — отключить колонку или, без name, вернуть звук на Станцию; mode — сменить режим"
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Для connect, add и disconnect: название колонки, как его назвал пользователь. Для connect пусто — последняя подключённая, для disconnect пусто — все."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": Play::TOOL,
+                        "description": "Для mode: speaker — играет только одна Bluetooth-колонка; speaker_and_station — она и сама Станция; group — все знакомые Bluetooth-колонки вместе; group_and_station — они и Станция"
+                    }
+                },
+                "required": ["action"]
+            }
+        })]
+    }
+
+    fn configure(&self, settings: Map<String, Value>) {
+        *self.0.settings.write().unwrap() = Settings::read(&settings);
+        self.0.version.fetch_add(1, Ordering::Relaxed);
+        self.0.choose_mode(&settings);
+    }
+
+    fn request(&self, method: &str, params: Value) -> Response<'_> {
+        let (method, app) = (method.to_owned(), self.0.clone());
+        Box::pin(async move {
+            match method.as_str() {
+                "command" => Ok(app.command(params.as_str().unwrap_or("")).await),
+                "tool" if params["name"] == "bluetooth_speaker" => app.tool(&params["arguments"]).await,
+                "tool" => Err("Нет такого инструмента".into()),
+                "panel.action" => app.panel(&params).await,
+                "uninstall" => {
+                    app.release().await;
+                    Ok(Value::Null)
+                }
+                _ => Ok(Value::Null),
+            }
+        })
+    }
+}
+
+fn main() -> std::io::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(args) = args.strip_prefix(&["tee".to_owned()][..]) {
+        tee::run(args);
+        return Ok(());
+    }
+    serve()
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn serve() -> std::io::Result<()> {
+    process::serve_rpc(|init, host| {
+        let app = Arc::new(App {
+            host,
+            settings: RwLock::new(Settings::read(&init.settings)),
+            state: Mutex::new(State::load()),
+            version: AtomicU64::new(0),
+            busy: Arc::default(),
+        });
+        app.choose_mode(&init.settings);
+        tokio::spawn(app.clone().keep());
+        tokio::spawn(app.clone().follow());
+        Ok(Box::new(Speakers(app)))
+    })
+    .await
+}
