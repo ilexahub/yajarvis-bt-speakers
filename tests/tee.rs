@@ -105,8 +105,13 @@ impl Lab {
         Self { dir, _one }
     }
     fn route(&self, outputs: &[(&str, u64)]) {
+        self.route_settling(outputs, 0);
+    }
+    /// `settled` — когда колонки проснутся после подключения, мс Unix-времени.
+    fn route_settling(&self, outputs: &[(&str, u64)], settled: i64) {
+        let settled: std::collections::HashMap<_, _> = outputs.iter().map(|(device, _)| (*device, settled)).collect();
         let outputs: Vec<_> = outputs.iter().map(|(device, delay)| json!({"device": device, "delay": delay})).collect();
-        fs::write(self.dir.join("tmp"), json!({"lag": 200, "pid": std::process::id(), "outputs": outputs}).to_string()).unwrap();
+        fs::write(self.dir.join("tmp"), json!({"lag": 200, "pid": std::process::id(), "outputs": outputs, "settled": settled}).to_string()).unwrap();
         fs::rename(self.dir.join("tmp"), self.dir.join("outputs.json")).unwrap();
     }
     fn tee(&self, profile: &str) -> Child {
@@ -232,6 +237,40 @@ fn slow_speaker_does_not_lose_the_beginning() {
     assert!(heard[0].1 <= 960, "пропало {} мс начала", heard[0].1 / 48);
     timeline(MAIN, &heard, 1..6 * 48_000);
     assert!(lab.heard("default").is_empty(), "Станция вмешалась зря");
+}
+
+/// Только что подключённая колонка несколько секунд принимает звук, но молчит (замер на Ginzzu-204).
+/// Это время с ней вместе играет Станция, и ни слова не пропадает.
+#[test]
+fn station_covers_a_waking_speaker() {
+    let lab = Lab::new("waking");
+    // Плагин ещё не видел колонку: ядро заметило её раньше.
+    lab.route(&[]);
+    let mut tee = lab.tee("a2dp");
+    let begin = now_us();
+    let mut input = tee.stdin.take().unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| feed(&mut input, 0, 5000));
+        sleep(Duration::from_millis(700));
+        lab.route_settling(&[(MAIN, 0)], begin / 1000 + 2500);
+    });
+    drop(input);
+    assert!(tee.wait().unwrap().success());
+    let station = lab.heard("default");
+    let (first, last) = (station.first().expect("Станция молчит, начало пропало"), station.last().unwrap());
+    eprintln!("Станция играла кадры {}…{}, замолчала через {} мс после подключения", first.1, last.1, (last.0 - begin) / 1000);
+    assert!(first.1 <= 960);
+    assert!((2300..3000).contains(&((last.0 - begin) / 1000)));
+    // Обе звучат в одно и то же время с учётом запаздывания Bluetooth: перехода не слышно.
+    together(&lab, &[(MAIN, 0), ("default", 200)], 1..48_000);
+    timeline(MAIN, &lab.heard(MAIN), 1..5 * 48_000);
+
+    // Плагин выключен: узнать, давно ли подключена колонка, не у кого, и Станция не вмешивается.
+    fs::remove_file(lab.dir.join("outputs.json")).unwrap();
+    let mut tee = lab.tee("a2dp");
+    tee.stdin.take().unwrap().write_all(&frames(500_000, 48_000)).unwrap();
+    tee.wait().unwrap();
+    assert!(lab.heard("default").iter().all(|(_, tag)| *tag < 500_000), "Станция вмешалась зря");
 }
 
 /// Колонка занята музыкой (ядро 0.11.7 открывает для ответа второй поток). Ответ целиком произносит Станция,

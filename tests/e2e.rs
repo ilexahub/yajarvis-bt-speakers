@@ -586,6 +586,11 @@ async fn plays_on_several_speakers() {
     // Одна колонка тоже играет через раздачу, чтобы при её пропаже музыка перешла на Станцию.
     assert!(lab.alsa_conf().contains(" tee "));
     lab.shared(&[(JBL, 0)]).await;
+    // Колонка только что подключена: первые секунды с ней вместе должна играть Станция.
+    let route: Value = serde_json::from_slice(&std::fs::read(lab.dir.join("outputs.json")).unwrap()).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let left = route["settled"][JBL].as_u64().unwrap() as i64 - now as i64;
+    assert!((1500..=3500).contains(&left), "колонке осталось просыпаться {left} мс");
 
     // Станция и колонка.
     let text = lab.tool(json!({"action": "mode", "mode": "speaker_and_station"})).await;

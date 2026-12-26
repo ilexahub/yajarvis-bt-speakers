@@ -14,6 +14,7 @@ use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json, process};
 use names::{Phrase, Pick, pick};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
@@ -121,9 +122,16 @@ struct App {
     host: process::HostLink,
     settings: RwLock<Settings>,
     state: Mutex<State>,
+    /// Когда проснутся колонки, которые подключил сам плагин, мс Unix-времени.
+    waking: Mutex<HashMap<String, u64>>,
     /// Растёт при каждой перемене настроек или режима: пора пересчитать, куда раздавать звук.
     version: AtomicU64,
     busy: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Когда проснётся колонка, подключённая прямо сейчас.
+fn wakes_at() -> u64 {
+    tee::unix_ms() + tee::SETTLE.as_millis() as u64
 }
 
 /// Записать целиком: читатель не увидит половину файла.
@@ -214,7 +222,11 @@ impl App {
         let play = self.play();
         // До подключения: увидев колонку, ядро сразу начнёт на неё играть.
         let _ = alsa::enable().await;
+        let connected = bt.outputs().await.is_ok_and(|list| list.contains(&device.mac));
         bt.connect(device, play.group).await?;
+        if !connected {
+            self.waking.lock().unwrap().insert(device.mac.clone(), wakes_at());
+        }
         self.remember(|s| {
             s.targets.retain(|m| play.group && *m != device.mac);
             s.targets.push(device.mac.clone());
@@ -586,6 +598,8 @@ impl App {
         let mut done: Option<(Vec<(String, u32)>, u8)> = None;
         let mut shared = None;
         let (mut tick, mut source) = (0u32, false);
+        // Когда проснётся каждая подключённая колонка. Те, что были до запуска плагина, давно не спят.
+        let mut awake: HashMap<(String, u32), u64> = HashMap::new();
         loop {
             tokio::time::sleep(Duration::from_millis(if done.is_some() { 500 } else { 1000 })).await;
             let bt = match link.take() {
@@ -608,9 +622,17 @@ impl App {
                 source = bt::mode() == Mode::Source;
             }
             tick = tick.wrapping_add(1);
+            let first = shared.is_none();
+            awake.retain(|link, _| links.contains(link));
+            for link in &links {
+                awake.entry(link.clone()).or_insert_with(|| {
+                    let ours = self.waking.lock().unwrap().remove(&link.0);
+                    ours.unwrap_or_else(|| if first { 0 } else { wakes_at() })
+                });
+            }
             let now = Some((links.clone(), source, self.version.load(Ordering::Relaxed)));
             if now != shared {
-                self.share(bt, &links, source).await;
+                self.share(bt, &awake, source).await;
                 shared = now;
             }
             if links.is_empty() {
@@ -636,7 +658,7 @@ impl App {
 
     /// Сказать `tee`, куда раздавать звук. Через него играет и единственная колонка: если она пропадёт,
     /// музыку подхватит Станция.
-    async fn share(&self, bt: &Bt, links: &[(String, u32)], source: bool) {
+    async fn share(&self, bt: &Bt, awake: &HashMap<(String, u32), u64>, source: bool) {
         let play = self.play();
         if source {
             // Не вышло — одна колонка играет, как без плагина.
@@ -644,25 +666,32 @@ impl App {
         } else {
             alsa::disable().await;
         }
-        if !source || links.is_empty() {
+        if !source {
             let _ = std::fs::remove_file(alsa::ROUTE);
             return;
         }
+        let mut links: Vec<_> = awake.iter().map(|((mac, _), settled)| (mac, *settled)).collect();
+        links.sort();
         let devices = bt.devices().await.unwrap_or_default();
         let settings = self.settings.read().unwrap();
         let mut outputs = vec![];
-        if play.station {
+        if play.station && !links.is_empty() {
             outputs.push(tee::Output { device: tee::STATION.into(), delay: settings.station_delay });
         }
         // Без группы колонка одна, но её сдвиг нужен, чтобы подстроить под неё Станцию.
         if play.group || links.len() == 1 {
-            outputs.extend(links.iter().map(|(mac, _)| {
+            outputs.extend(links.iter().map(|&(mac, _)| {
                 let name = devices.iter().find(|d| d.mac == *mac).map(Device::title).unwrap_or_default();
                 let same = |n: &&Named| bt::clean_mac(&n.device).map_or(n.device == name, |m| m == *mac);
                 tee::Output { device: mac.clone(), delay: settings.names.iter().find(same).map_or(0, |n| n.delay) }
             }));
         }
-        if let Err(e) = save(alsa::ROUTE, &json!(tee::Route { lag: settings.station_delay, pid: std::process::id(), outputs })) {
+        if let Err(e) = save(alsa::ROUTE, &json!(tee::Route {
+            lag: settings.station_delay,
+            pid: std::process::id(),
+            outputs,
+            settled: links.iter().map(|&(mac, at)| (mac.clone(), at)).collect(),
+        })) {
             eprintln!("bt-speakers: {}: {e}", alsa::ROUTE);
         }
     }
@@ -752,6 +781,7 @@ async fn serve() -> std::io::Result<()> {
             host,
             settings: RwLock::new(Settings::read(&init.settings)),
             state: Mutex::new(State::load()),
+            waking: Mutex::default(),
             version: AtomicU64::new(0),
             busy: Arc::default(),
         });

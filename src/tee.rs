@@ -24,7 +24,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Куда раздавать. Файл пишет плагин, меняться он может прямо во время музыки.
@@ -36,6 +36,15 @@ pub struct Route {
     /// Процесс плагина: если его больше нет, раздачу прекращаем.
     pub pid: u32,
     pub outputs: Vec<Output>,
+    /// Подключённые колонки и время, когда они проснутся, мс Unix-времени. 0 — давно подключена.
+    pub settled: HashMap<String, u64>,
+}
+
+/// Столько колонка молчит после подключения, хотя звук уже принимает. У Ginzzu-204 намерено три секунды.
+pub const SETTLE: Duration = Duration::from_millis(3500);
+
+pub fn unix_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_millis() as u64)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -302,12 +311,18 @@ struct Player {
 fn supervise(shared: &Arc<Shared>, path: &Path, main: &str, format: Format) {
     let mut players: HashMap<String, Player> = HashMap::new();
     let (mut wanted, mut lag) = (vec![], 0);
+    let mut settled = HashMap::new();
     let mut rescue = false;
     let mut playing_since: Option<Instant> = None;
     for tick in 0u64.. {
         if tick % 3 == 0 {
-            (wanted, lag) = read_route(path, main);
+            (wanted, lag, settled) = read_route(path, main);
         }
+        // Все внешние колонки ещё просыпаются: пусть пока слышно хотя бы Станцию.
+        // Плагин работает, а колонку ещё не видел — значит, она подключилась только что.
+        let new = !settled.is_empty() && shared.born.elapsed() < SETTLE;
+        let asleep = |o: &Output| settled.get(&o.device).map_or(new, |at| *at > unix_ms());
+        let waking = wanted.iter().all(|o| o.device != STATION && asleep(o));
         // Динамик Станции, включённый на подмену, за живую колонку не считаем.
         let (overdue, asleep) = (shared.overdue(LOST), shared.overdue(LOST * 2));
         let hopeless = rescue || shared.hopeless();
@@ -325,11 +340,13 @@ fn supervise(shared: &Arc<Shared>, path: &Path, main: &str, format: Format) {
 
         shared.lag.store(lag, Ordering::Relaxed);
         let sounds = players.values().any(|p| p.next.load(Ordering::Relaxed) > 0 && !lost(p));
-        shared.echo.store(sounds && !rescue && !asked(STATION), Ordering::Relaxed);
+        shared.echo.store(sounds && !rescue && !waking && !asked(STATION), Ordering::Relaxed);
         let base = wanted.iter().map(|o| o.delay).min().unwrap_or(0);
         let mut outputs = wanted.clone();
-        if rescue && !asked(STATION) {
-            outputs.push(Output { device: STATION.into(), delay: base });
+        if (rescue || waking) && !asked(STATION) {
+            // Просыпающаяся колонка зазвучит с запаздыванием: Станция играет с ним же, и перехода не слышно.
+            let late = if rescue { 0 } else { lag };
+            outputs.push(Output { device: STATION.into(), delay: base + late });
         }
         shared.delay.store(outputs.iter().map(|o| o.delay - base).max().unwrap_or(0), Ordering::Relaxed);
         players.retain(|device, player| {
@@ -354,16 +371,21 @@ fn supervise(shared: &Arc<Shared>, path: &Path, main: &str, format: Format) {
     }
 }
 
-fn read_route(path: &Path, main: &str) -> (Vec<Output>, u64) {
+/// Куда играть, запаздывание Bluetooth и подключённые колонки (пусто — плагин выключен, спросить не у кого).
+fn read_route(path: &Path, main: &str) -> (Vec<Output>, u64, HashMap<String, u64>) {
     let route = std::fs::read(path).ok().and_then(|raw| serde_json::from_slice::<Route>(&raw).ok());
     let route = route.unwrap_or(Route { lag: LAG, ..Route::default() });
     let alive = route.pid > 0 && Path::new(&format!("/proc/{}", route.pid)).exists();
-    let mut outputs = if alive { route.outputs } else { vec![] };
+    let (mut outputs, mut settled) = if alive { (route.outputs, route.settled) } else { Default::default() };
+    if alive {
+        // Динамик Станции не спит никогда. Заодно непустой список говорит, что плагин на месте.
+        settled.insert(STATION.to_owned(), 0);
+    }
     if !outputs.iter().any(|o| o.device == main) {
         // Колонку, которую выбрало ядро, играем всегда, даже если плагин уже выключен.
         outputs.push(Output { device: main.to_owned(), delay: 0 });
     }
-    (outputs, route.lag)
+    (outputs, route.lag, settled)
 }
 
 /// Обычное запаздывание Bluetooth-колонки, мс.
