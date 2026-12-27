@@ -57,6 +57,8 @@ struct Fake {
 
 const FULL: u16 = 0x7f7f;
 const STATION_CONF: &str = include_str!("20-bluealsa.conf");
+const STATION_SOUND: &str = include_str!("asound-mini2.conf");
+const MAIN_CONF: &str = "# главный файл ALSA\n";
 
 impl Fake {
     fn new(mac: &'static str, name: &'static str, uuid: &str, class: u32, paired: bool) -> Self {
@@ -315,6 +317,13 @@ impl Lab {
         std::fs::write(&amixer, script).unwrap();
         std::fs::set_permissions(&amixer, std::fs::Permissions::from_mode(0o755)).unwrap();
         station_volume(&dir, 100);
+        std::fs::write(dir.join("station.conf"), STATION_SOUND).unwrap();
+        std::fs::write(dir.join("main.conf"), MAIN_CONF).unwrap();
+        // Проверка после подмены: устройство открывается, пока рядом нет файла `mute`.
+        let aplay = dir.join("aplay");
+        let script = format!("#!/bin/sh\necho \"$MALLOC_ARENA_MAX $*\" >> {0}/checks\n[ ! -e {0}/mute ]\n", dir.display());
+        std::fs::write(&aplay, script).unwrap();
+        std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o755)).unwrap();
         let bin = std::env::var("BT_SPEAKERS_BIN").unwrap_or(env!("CARGO_BIN_EXE_bt-speakers").into());
         let mut child = Command::new(bin)
             .current_dir(&dir)
@@ -322,6 +331,9 @@ impl Lab {
             .env("DBUS_SYSTEM_BUS_ADDRESS", &address)
             .env("BT_SPEAKERS_AMIXER", &amixer)
             .env("BT_SPEAKERS_ALSA_CONF", dir.join("20-bluealsa.conf"))
+            .env("BT_SPEAKERS_ASOUND", dir.join("station.conf"))
+            .env("BT_SPEAKERS_ALSA_MAIN", dir.join("main.conf"))
+            .env("BT_SPEAKERS_APLAY", dir.join("aplay"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -577,8 +589,7 @@ async fn works_like_on_the_station() {
 #[tokio::test]
 async fn plays_on_several_speakers() {
     let lab = Lab::start(true).await;
-    if !std::fs::read_to_string("/proc/self/uid_map").unwrap().trim_start().starts_with("0 ") || unsafe { libc::geteuid() } != 0 {
-        eprintln!("пропущен: нужны права на монтирование (unshare -Urm)");
+    if !may_mount() {
         return;
     }
     assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
@@ -666,4 +677,88 @@ async fn plays_on_several_speakers() {
     assert_ne!(lab.alsa_conf(), STATION_CONF);
     lab.plugin.call("uninstall", Value::Null, Duration::from_secs(5)).await.unwrap();
     assert_eq!(lab.alsa_conf(), STATION_CONF);
+}
+
+fn may_mount() -> bool {
+    let root = std::fs::read_to_string("/proc/self/uid_map").unwrap().trim_start().starts_with("0 ") && unsafe { libc::geteuid() } == 0;
+    if !root {
+        eprintln!("пропущен: нужны права на монтирование (unshare -Urm)");
+    }
+    root
+}
+
+impl Lab {
+    /// Дождаться, пока основной звук Станции будет подменён для Алисы или вернётся на место.
+    async fn alice_moved(&self, moved: bool) -> String {
+        let read = |name: &str| std::fs::read_to_string(self.dir.join(name)).unwrap();
+        for _ in 0..80 {
+            let (station, main) = (read("station.conf"), read("main.conf"));
+            if moved && station.contains(" alice ") && main != MAIN_CONF || !moved && station == STATION_SOUND && main == MAIN_CONF {
+                return station;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("подмена: нужна {moved}, а сейчас\n{}", read("station.conf"));
+    }
+}
+
+/// Музыку Алисы переносим только по желанию и только пока есть куда. Не вышло — всё возвращаем.
+#[tokio::test]
+async fn moves_the_music_of_alice() {
+    let lab = Lab::start(true).await;
+    if !may_mount() {
+        return;
+    }
+    let mut maind = Command::new("/bin/sh");
+    maind.arg0("/system/vendor/quasar/maind").args(["-c", "while :; do sleep 1; done", "--mediad"]).env("MALLOC_ARENA_MAX", "2");
+    let maind = maind.kill_on_drop(true).spawn().unwrap();
+    let configure = async |on: bool| {
+        lab.plugin.call("configure", json!({"alice_music": on}), Duration::from_secs(5)).await.unwrap();
+    };
+
+    // Выключено: звук Алисы не тронут, а на странице сказано почему.
+    lab.command("подключи колонку jbl flip 5").await;
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    lab.alice_moved(false).await;
+    let status = lab.panel("status", "", "").await["message"].as_str().unwrap().to_owned();
+    assert!(status.starts_with("Подключена колонка JBL Flip 5. Музыка, которую включила Алиса, остаётся"), "{status}");
+    assert_eq!(lab.command("какая колонка подключена").await, "Подключена колонка JBL Flip 5.");
+
+    configure(true).await;
+    let conf = lab.alice_moved(true).await;
+    if let Ok(dir) = std::env::var("DUMP_DIR") {
+        std::fs::write(Path::new(&dir).join("patched.conf"), &conf).unwrap();
+    }
+    let checks = std::fs::read_to_string(lab.dir.join("checks")).unwrap();
+    let tail = " -q -D default -t raw -r 48000 -c 2 -f S16_LE /dev/null";
+    assert!(checks.starts_with(&format!("{tail}\n2{tail}\n")), "проверены и Джарвис, и Алиса: {checks}");
+    assert!(checks.contains("bluealsa_direct"), "колонка не занята заранее: {checks}");
+    assert_eq!(lab.panel("status", "", "").await["message"], "Подключена колонка JBL Flip 5.");
+
+    // Колонки нет — звук Алисы как на заводе. Вернулась — снова идёт на неё.
+    lab.command("отключи колонку").await;
+    lab.alice_moved(false).await;
+    lab.command("подключи колонку jbl flip 5").await;
+    lab.alice_moved(true).await;
+    configure(false).await;
+    lab.alice_moved(false).await;
+
+    // Динамик после подмены не открылся: Станция не должна замолчать.
+    std::fs::write(lab.dir.join("mute"), "").unwrap();
+    configure(true).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    lab.alice_moved(false).await;
+    let status = lab.panel("status", "", "").await["message"].as_str().unwrap().to_owned();
+    assert!(status.ends_with("она остаётся на динамике Станции."), "{status}");
+    std::fs::remove_file(lab.dir.join("mute")).unwrap();
+
+    // Удаление плагина и выключенная Алиса.
+    configure(false).await;
+    configure(true).await;
+    lab.alice_moved(true).await;
+    drop(maind);
+    lab.alice_moved(false).await;
+    lab.plugin.call("uninstall", Value::Null, Duration::from_secs(5)).await.unwrap();
+    lab.alice_moved(false).await;
 }

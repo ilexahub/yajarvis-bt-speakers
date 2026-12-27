@@ -3,8 +3,10 @@
 //! Плагин YaJarvis: внешние Bluetooth-колонки голосом, через ассистента и из карточки в панели.
 //! Звук выводит само ядро: в режиме «Передача» оно подхватывает подключённую колонку за несколько секунд.
 
+mod alice;
 mod alsa;
 mod bt;
+mod hub;
 mod names;
 mod tee;
 mod volume;
@@ -30,6 +32,10 @@ const PANEL: Duration = Duration::from_secs(18);
 const BUSY: &str = "Я ещё занимаюсь прошлой колонкой. Повторите через полминуты.";
 const NEED_SOURCE: &str = "Сначала включите передачу звука. В панели Джарвиса откройте настройки, раздел «Сеть», \
     и выберите для Bluetooth режим «Передача». Это нужно сделать один раз.";
+
+const ALICE_STAYS: &str = "Музыка, которую включила Алиса, остаётся на Станции. Чтобы и она шла сюда, \
+    включите «Музыку Алисы» на этой странице.";
+const ALICE_FAILED: &str = "Музыку Алисы на этой Станции перенести не получилось, она остаётся на динамике Станции.";
 
 /// На чём играть. Ядро выводит звук на одну колонку, на все остальные — `tee`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -75,6 +81,7 @@ struct Named {
 struct Settings {
     auto_connect: bool,
     follow_volume: bool,
+    alice_music: bool,
     station_delay: u64,
     names: Vec<Named>,
 }
@@ -105,6 +112,7 @@ impl Settings {
         Self {
             auto_connect: raw.get("auto_connect").and_then(Value::as_bool).unwrap_or(true),
             follow_volume: raw.get("follow_volume").and_then(Value::as_bool).unwrap_or(true),
+            alice_music: raw.get("alice_music").and_then(Value::as_bool).unwrap_or(false),
             station_delay: raw.get("station_delay").and_then(Value::as_f64).map_or(tee::LAG, |v| v as u64),
             names: names
                 .map(|row| Named {
@@ -124,6 +132,8 @@ struct App {
     state: Mutex<State>,
     /// Когда проснутся колонки, которые подключил сам плагин, мс Unix-времени.
     waking: Mutex<HashMap<String, u64>>,
+    /// Музыку Алисы просили перенести на колонку, но на этой Станции не вышло.
+    alice_failed: Mutex<bool>,
     /// Растёт при каждой перемене настроек или режима: пора пересчитать, куда раздавать звук.
     version: AtomicU64,
     busy: Arc<tokio::sync::Mutex<()>>,
@@ -455,7 +465,17 @@ impl App {
         let text = |r: Result<String, String>| json!({"message": r.unwrap_or_else(|e| e)});
         let value = request["value"].as_str().unwrap_or("");
         match (request["action"].as_str().unwrap_or(""), request["step"].as_str().unwrap_or("")) {
-            ("status", _) => Ok(text(self.status().await)),
+            ("status", _) => {
+                let status = self.status().await;
+                let playing = async { Bt::open().await?.outputs().await }.await.is_ok_and(|list| !list.is_empty());
+                let wanted = self.settings.read().unwrap().alice_music;
+                let more = match playing && matches!(alice::mark(), Ok(Some(_)) | Err(_)) {
+                    true if *self.alice_failed.lock().unwrap() => format!(" {ALICE_FAILED}"),
+                    true if !wanted => format!(" {ALICE_STAYS}"),
+                    _ => String::new(),
+                };
+                Ok(text(status.map(|t| t + &more)))
+            }
             ("disconnect", _) => {
                 let done = self.disconnect("", PANEL).await;
                 Ok(text(done.map(|t| t.unwrap_or("Внешняя колонка не подключена.".into()))))
@@ -597,7 +617,8 @@ impl App {
         let mut link: Option<Bt> = None;
         let mut done: Option<(Vec<(String, u32)>, u8)> = None;
         let mut shared = None;
-        let (mut tick, mut source) = (0u32, false);
+        let mut hub: Option<std::process::Child> = None;
+        let (mut tick, mut source, mut alice) = (0u32, false, None);
         // Когда проснётся каждая подключённая колонка. Те, что были до запуска плагина, давно не спят.
         let mut awake: HashMap<(String, u32), u64> = HashMap::new();
         loop {
@@ -621,6 +642,12 @@ impl App {
             if tick % 5 == 0 {
                 source = bt::mode() == Mode::Source;
             }
+            // Без внешней колонки звук Алисы не трогаем совсем.
+            if links.is_empty() || !source || !self.settings.read().unwrap().alice_music {
+                alice = None;
+            } else if tick % 5 == 0 || alice.is_none() {
+                alice = Some(alice::mark());
+            }
             tick = tick.wrapping_add(1);
             let first = shared.is_none();
             awake.retain(|link, _| links.contains(link));
@@ -630,9 +657,37 @@ impl App {
                     ours.unwrap_or_else(|| if first { 0 } else { wakes_at() })
                 });
             }
-            let now = Some((links.clone(), source, self.version.load(Ordering::Relaxed)));
+            let now = Some((links.clone(), source, self.version.load(Ordering::Relaxed), alice.clone()));
+            if hub.as_mut().is_some_and(|h| !matches!(h.try_wait(), Ok(None))) {
+                eprintln!("bt-speakers: держатель колонки остановился, запускаю заново");
+                hub = alice::hub().ok();
+            }
             if now != shared {
                 self.share(bt, &awake, source).await;
+                let moved = match &alice {
+                    Some(Ok(Some(mark))) => alsa::enable_alice(mark).await,
+                    Some(Err(e)) => {
+                        alsa::disable_alice().await;
+                        Err(e.clone())
+                    }
+                    _ => {
+                        alsa::disable_alice().await;
+                        Ok(())
+                    }
+                };
+                match (&moved, &alice) {
+                    (Ok(()), Some(Ok(Some(_)))) => hub = hub.or_else(|| alice::hub().ok()),
+                    _ => {
+                        if let Some(mut hub) = hub.take() {
+                            let _ = hub.kill();
+                            let _ = hub.wait();
+                        }
+                    }
+                }
+                if let Err(e) = &moved {
+                    eprintln!("bt-speakers: музыка Алисы остаётся на Станции: {e}");
+                }
+                *self.alice_failed.lock().unwrap() = moved.is_err();
                 shared = now;
             }
             if links.is_empty() {
@@ -699,6 +754,8 @@ impl App {
     /// Перед удалением плагина: вернуть Станции её настройку, а колонкам полную громкость.
     async fn release(&self) {
         self.remember(|s| (s.group, s.station) = (false, false));
+        self.settings.write().unwrap().alice_music = false;
+        alsa::disable_alice().await;
         let _ = std::fs::remove_file(alsa::ROUTE);
         alsa::disable().await;
         self.settings.write().unwrap().follow_volume = false;
@@ -771,6 +828,14 @@ fn main() -> std::io::Result<()> {
         tee::run(args);
         return Ok(());
     }
+    if let Some(args) = args.strip_prefix(&["alice".to_owned()][..]) {
+        alice::run(args);
+        return Ok(());
+    }
+    if args == ["hub"] {
+        hub::run();
+        return Ok(());
+    }
     serve()
 }
 
@@ -782,6 +847,7 @@ async fn serve() -> std::io::Result<()> {
             settings: RwLock::new(Settings::read(&init.settings)),
             state: Mutex::new(State::load()),
             waking: Mutex::default(),
+            alice_failed: Mutex::default(),
             version: AtomicU64::new(0),
             busy: Arc::default(),
         });

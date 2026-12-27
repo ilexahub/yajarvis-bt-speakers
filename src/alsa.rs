@@ -4,7 +4,11 @@
 //! колонку и обрывает музыку, если она пропала. Поэтому мы просим ALSA отдавать звук процессу `tee`:
 //! он играет на всех нужных колонках, а при пропаже переводит музыку на Станцию.
 //! Файлы Станции не меняются: поверх настройки монтируется наша копия, и после перезагрузки её нет.
+//!
+//! Так же, но отдельно и только по желанию, подменяется основное устройство `default` для процессов Алисы:
+//! тогда на колонки идёт и та музыка, которую включила она.
 
+use crate::alice::Mark;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -71,10 +75,86 @@ pcm.bt_speakers_sco {{
     ))
 }
 
+/// Основная настройка звука Станции и файл, с которого ALSA начинает чтение.
+fn station_files() -> (PathBuf, PathBuf) {
+    let path = |key: &str, usual: &str| std::env::var(key).unwrap_or_else(|_| usual.into()).into();
+    (path("BT_SPEAKERS_ASOUND", "/etc/asound.conf"), path("BT_SPEAKERS_ALSA_MAIN", "/usr/share/alsa/alsa.conf"))
+}
+
+const DEFAULT: &str = "pcm.!default {";
+/// Устройство по-прежнему ведёт на динамик: им играют все, кроме Алисы.
+const OUT: &str = "bt_speakers_out_";
+const ALICE_COPIES: [&str; 2] = ["asound.conf", "alsa.conf"];
+const STAMP: &str = "# bt-speakers";
+
+/// Содержимое фигурных скобок, которые открываются в самом начале `text`.
+fn block(text: &str) -> Option<&str> {
+    let (mut depth, mut comment) = (0, false);
+    for (i, c) in text.char_indices() {
+        match c {
+            '\n' => comment = false,
+            '#' => comment = true,
+            _ if comment => {}
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[..=i]);
+                }
+            }
+            _ if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Настройка Станции, в которой процессы Алисы (их выдаёт переменная окружения `mark`) играют в `bt-speakers alice`,
+/// а все остальные — как раньше. Запись с микрофонов не трогаем.
+fn render_station(original: &str, mark: &Mark, exe: &str, route: &str) -> Option<String> {
+    let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b));
+    let Mark { key, value } = mark;
+    if ![key, value, exe, route].into_iter().all(plain) || original.contains(STAMP) || original.matches(DEFAULT).count() != 1 {
+        return None;
+    }
+    let default = block(&original[original.find(DEFAULT)? + DEFAULT.len() - 1..])?;
+    if !default.contains("playback.pcm") {
+        return None;
+    }
+    Some(format!(
+        "{original}
+{STAMP}: музыка Алисы на Bluetooth-колонках.
+pcm.{OUT}none {default}
+pcm.bt_speakers_null {{
+\ttype null
+}}
+pcm.\"{OUT}{value}\" {{
+\ttype file
+\tslave.pcm bt_speakers_null
+\tfile \"|if [ -x {exe} ]; then exec {exe} alice {route} %r %c %f; else unset {key} LD_PRELOAD LD_LIBRARY_PATH; exec aplay -q -D default -t raw -r %r -c %c -f %f; fi\"
+\tformat raw
+}}
+pcm.default.!playback {{
+\tpcm {{
+\t\t@func refer
+\t\tname {{ @func concat strings [ \"pcm.{OUT}\" {{ @func getenv vars [ {key} ] default none }} ] }}
+\t}}
+}}
+"
+    ))
+}
+
 async fn system(command: &str, args: &[&str]) -> Result<(), String> {
+    run(command, args, None).await
+}
+
+async fn run(command: &str, args: &[&str], mark: Option<&Mark>) -> Result<(), String> {
     let mut child = Command::new("/bin/sh");
     child.arg("-c").arg(format!("exec {command} \"$@\"")).arg(command).args(args);
     child.env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin").kill_on_drop(true);
+    if let Some(mark) = mark {
+        child.env(&mark.key, &mark.value);
+    }
     match timeout(Duration::from_secs(3), child.output()).await {
         Ok(Ok(out)) if out.status.success() => Ok(()),
         Ok(Ok(out)) => Err(format!("{command}: {}", String::from_utf8_lossy(&out.stderr).trim())),
@@ -124,6 +204,64 @@ pub async fn disable() {
     }
 }
 
+fn stamped(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|t| t.contains(STAMP))
+}
+
+/// Пустить на колонки и музыку Алисы. Действует с её следующего трека: уже открытое устройство не меняется.
+pub async fn enable_alice(mark: &Mark) -> Result<(), String> {
+    let (station, main) = station_files();
+    let text = |e: std::io::Error| e.to_string();
+    let here = std::env::current_dir().map_err(text)?;
+    let exe = std::env::current_exe().map_err(text)?.to_string_lossy().into_owned();
+    let route = here.join(ROUTE).to_string_lossy().into_owned();
+    let ours = |t: String| t.contains(&format!("exec {exe} alice {route} ")) && t.contains(&format!("pcm.\"{OUT}{}\"", mark.value)) && t.contains(&format!("vars [ {} ]", mark.key));
+    if stamped(&main) && fs::read_to_string(&station).is_ok_and(ours) {
+        return Ok(());
+    }
+    disable_alice().await;
+    let original = fs::read_to_string(&station).map_err(text)?;
+    let patched = render_station(&original, mark, &exe, &route).ok_or("незнакомый вид настройки звука Станции")?;
+    // Программа, которая уже работает, перечитывает настройку, только когда меняется главный файл ALSA.
+    let copies = [patched, format!("{}\n{STAMP}\n", fs::read_to_string(&main).map_err(text)?)];
+    let mut result = Ok(());
+    for ((name, content), target) in ALICE_COPIES.iter().zip(copies).zip([&station, &main]) {
+        fs::write(name, content).map_err(text)?;
+        if result.is_ok() {
+            result = system("mount", &["-o", "bind", &here.join(name).to_string_lossy(), &target.to_string_lossy()]).await;
+        }
+    }
+    // Здесь меняется основной звук Станции, поэтому сразу проверяем: устройство должно открыться и у нас,
+    // и у Алисы. Иначе всё возвращаем.
+    let aplay = crate::tee::aplay();
+    let silence = ["-q", "-D", crate::tee::STATION, "-t", "raw", "-r", "48000", "-c", "2", "-f", "S16_LE", "/dev/null"];
+    for mark in [None, Some(mark)] {
+        if result.is_ok() {
+            result = run(&aplay, &silence, mark).await;
+        }
+    }
+    if result.is_err() {
+        disable_alice().await;
+    }
+    result
+}
+
+/// Вернуть Алисе динамик Станции.
+pub async fn disable_alice() {
+    let (station, main) = station_files();
+    for path in [&station, &main] {
+        for _ in 0..3 {
+            if !stamped(path) {
+                break;
+            }
+            if let Err(e) = system("umount", &[&path.to_string_lossy()]).await {
+                eprintln!("bt-speakers: музыка Алисы: {e}");
+                break;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,5 +281,29 @@ mod tests {
         assert!(render(STATION, "/data/a b", "/x").is_none());
         assert!(render(STATION, "/data/$(id)", "/x").is_none());
         assert!(render("pcm.other {}", "/a", "/x").is_none());
+    }
+
+    const MINI2: &str = include_str!("../tests/asound-mini2.conf");
+    const MIDI: &str = include_str!("../tests/asound-midi.conf");
+
+    #[test]
+    fn sends_only_alice_to_the_speakers() {
+        let mark = |key: &str, value: &str| Mark { key: key.into(), value: value.into() };
+        let alice = mark("MALLOC_ARENA_MAX", "2");
+        for conf in [MINI2, MIDI] {
+            let text = render_station(conf, &alice, "/data/x/bt-speakers", "/data/x/outputs.json").unwrap();
+            assert!(text.starts_with(conf), "настройка Станции должна остаться как была");
+            // Для остальных — точная копия прежнего устройства.
+            let block = |name: &str| block(&text[text.find(name).unwrap() + name.len() - 1..]).unwrap();
+            assert_eq!(block("pcm.!default {"), block("pcm.bt_speakers_out_none {"));
+            let code: String = text.lines().map(|l| l.split('#').next().unwrap()).collect();
+            assert_eq!(code.matches('{').count(), code.matches('}').count());
+            // Подменённую настройку второй раз не меняем.
+            assert!(render_station(&text, &alice, "/data/x/bt-speakers", "/x").is_none());
+        }
+        for (key, value, exe) in [("A", "", "/a"), ("A", "$(id)", "/a"), ("A;", "2", "/a"), ("A", "2", "/a b")] {
+            assert!(render_station(MINI2, &mark(key, value), exe, "/x").is_none(), "{key} {value} {exe}");
+        }
+        assert!(render_station("pcm.other {}", &alice, "/a", "/x").is_none());
     }
 }

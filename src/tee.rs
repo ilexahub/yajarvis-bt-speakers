@@ -9,7 +9,7 @@
 //! Для ядра этот процесс и есть колонка: вход читаем в темпе игры и выходим, когда звук закончился.
 //! Падать нельзя: ядро примет это за ошибку вывода и остановит музыку.
 
-use crate::alsa::DIRECT;
+use crate::{alsa::DIRECT, hub};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
@@ -76,11 +76,13 @@ const STUCK: Duration = Duration::from_millis(300);
 const REFUSALS: u32 = 3;
 /// Колонка вернулась, если играет без отставания уже столько. Станция замолкает.
 const FOUND: Duration = Duration::from_millis(1000);
+/// Столько тишины значит, что музыка на паузе. Колонка принимает один поток, поэтому зря её не занимаем.
+const QUIET: Duration = Duration::from_millis(1500);
 /// Расхождение, которое не слышно и поправлять не нужно.
 const SLACK: Duration = Duration::from_millis(8);
 
 #[derive(Clone, Copy)]
-struct Format {
+pub struct Format {
     rate: u32,
     channels: u32,
     name: &'static str,
@@ -88,7 +90,7 @@ struct Format {
 }
 
 impl Format {
-    fn read(rate: &str, channels: &str, name: &str) -> Option<Self> {
+    pub fn read(rate: &str, channels: &str, name: &str) -> Option<Self> {
         let known = [("U8", 1), ("S16_LE", 2), ("S24_3LE", 3), ("S24_LE", 4), ("S32_LE", 4), ("FLOAT_LE", 4)];
         let (name, sample) = known.into_iter().find(|(n, _)| *n == name)?;
         let (rate, channels) = (rate.parse().ok()?, channels.parse().ok()?);
@@ -96,7 +98,7 @@ impl Format {
             .then_some(Self { rate, channels, name, frame: sample * channels as usize })
     }
 
-    fn time(&self, bytes: usize) -> Duration {
+    pub fn time(&self, bytes: usize) -> Duration {
         Duration::from_secs_f64((bytes / self.frame) as f64 / f64::from(self.rate))
     }
 
@@ -112,6 +114,8 @@ struct Chunk {
     begun: Instant,
     offset: Duration,
     data: Vec<u8>,
+    /// Не тишина. Новое ядро между звуками присылает нули.
+    loud: bool,
 }
 
 #[derive(Default)]
@@ -123,11 +127,16 @@ struct Track {
 }
 
 struct Shared {
-    born: Instant,
+    /// С какого времени ждём колонку.
+    born: Mutex<Instant>,
+    /// Музыка на паузе: колонку отпустили, чтобы её могла занять Алиса.
+    quiet: AtomicBool,
     /// Хоть одно устройство открылось.
     opened: AtomicBool,
     /// Сколько раз открыть не удалось: колонка занята другим потоком или отключилась.
     refusals: AtomicU32,
+    /// Играет Алиса: её прошлый трек ещё может доигрывать и занимать колонку, поэтому отказам не удивляемся.
+    patient: bool,
     track: Mutex<Track>,
     news: Condvar,
     /// Самая большая задержка среди колонок, мс.
@@ -139,9 +148,11 @@ struct Shared {
 }
 
 impl Shared {
-    fn new() -> Self {
+    fn new(patient: bool) -> Self {
         Self {
-            born: Instant::now(),
+            patient,
+            born: Mutex::new(Instant::now()),
+            quiet: AtomicBool::default(),
             opened: AtomicBool::default(),
             refusals: AtomicU32::default(),
             track: Mutex::default(),
@@ -152,15 +163,27 @@ impl Shared {
         }
     }
 
+    fn waited(&self) -> Duration {
+        self.born.lock().unwrap_or_else(|e| e.into_inner()).elapsed()
+    }
+
+    /// Всё, что прислали, давно отзвучало.
+    fn silent(&self, format: Format) -> bool {
+        let track = self.track();
+        let last = track.chunks.iter().rev().find(|c| c.loud).or(track.chunks.front());
+        let end = last.and_then(|c| Some(*c.run.get()? + c.offset + format.time(c.data.len())));
+        !track.ended && end.is_some_and(|end| end + QUIET < Instant::now())
+    }
+
     /// Можно начинать: есть на чём играть. Иначе колонка, которая ещё открывается, пропустила бы начало фразы.
     fn ready(&self) -> bool {
-        self.opened.load(Ordering::Relaxed) || self.born.elapsed() > LOST * 3
+        self.opened.load(Ordering::Relaxed) || self.waited() > LOST * 3
     }
 
     /// Нужные колонки так и не открылись: пора звать Станцию.
     fn hopeless(&self) -> bool {
-        let tired = self.refusals.load(Ordering::Relaxed) >= REFUSALS || self.born.elapsed() > LOST * 2;
-        tired && !self.opened.load(Ordering::Relaxed)
+        let tired = !self.patient && self.refusals.load(Ordering::Relaxed) >= REFUSALS || self.waited() > LOST * 2;
+        tired && !self.opened.load(Ordering::Relaxed) && !self.quiet.load(Ordering::Relaxed)
     }
 
     /// Номер последнего куска, который должен был прозвучать `late` назад или раньше.
@@ -176,7 +199,8 @@ impl Shared {
     }
 }
 
-/// `tee <маршрут> <MAC> <профиль> <частота> <каналы> <формат>`
+/// `tee <маршрут> <MAC> <профиль> <частота> <каналы> <формат>`. Вместо MAC может быть `default`: тогда играет
+/// Алиса, и динамик Станции нужен, только если больше не на чем.
 pub fn run(args: &[String]) {
     // От aplay достались и его соединения со звуковой системой: здесь они не нужны.
     (3..256).for_each(|fd| unsafe {
@@ -222,8 +246,9 @@ impl Source {
 
 fn share(input: &mut impl Read, route: &str, main: &str, format: Format) {
     let source = Source::new();
-    let shared = Arc::new(Shared::new());
-    let (watch, path, main) = (shared.clone(), route.to_owned(), main.to_uppercase());
+    let shared = Arc::new(Shared::new(main == STATION));
+    let main = if main == STATION { main.to_owned() } else { main.to_uppercase() };
+    let (watch, path) = (shared.clone(), route.to_owned());
     let _ = thread::Builder::new().spawn(move || supervise(&watch, Path::new(&path), &main, format));
     if format.name == "S16_LE" && format.rate == 48_000 {
         let echo = shared.clone();
@@ -256,6 +281,14 @@ fn share(input: &mut impl Read, route: &str, main: &str, format: Format) {
         rest.extend_from_slice(&buf[..n]);
         let whole = rest.len() / format.frame * format.frame;
         let data: Vec<u8> = rest.drain(..whole).collect();
+        let loud = data.iter().any(|b| *b != 0);
+        if shared.quiet.load(Ordering::Relaxed) {
+            if !loud {
+                continue;
+            }
+            *shared.born.lock().unwrap_or_else(|e| e.into_inner()) = now;
+            shared.quiet.store(false, Ordering::Relaxed);
+        }
         // Звук прервался, и этот кусок уже не успеть отдать вовремя: начинаем отсчёт заново.
         if length.is_zero() || run.get().is_some_and(|start| now + PRIMED > *start + length) {
             (run, begun, length) = (Arc::default(), now, Duration::ZERO);
@@ -263,7 +296,7 @@ fn share(input: &mut impl Read, route: &str, main: &str, format: Format) {
         let time = format.time(data.len());
         let mut track = shared.track();
         track.held += data.len();
-        track.chunks.push_back(Arc::new(Chunk { run: run.clone(), begun, offset: length, data }));
+        track.chunks.push_back(Arc::new(Chunk { run: run.clone(), begun, offset: length, data, loud }));
         while track.held > format.bytes(KEEP) {
             let Some(old) = track.chunks.pop_front() else { break };
             track.held -= old.data.len();
@@ -314,13 +347,33 @@ fn supervise(shared: &Arc<Shared>, path: &Path, main: &str, format: Format) {
     let mut settled = HashMap::new();
     let mut rescue = false;
     let mut playing_since: Option<Instant> = None;
+    // Если колонку держит музыка Алисы, просим уступить. Просьба действует, пока живо соединение.
+    let mut asked = None;
     for tick in 0u64.. {
+        if main != STATION {
+            // Сначала колонку отпускают проигрыватели, и только потом её сможет занять Алиса.
+            if shared.quiet.load(Ordering::Relaxed) {
+                asked = None;
+            } else if asked.is_some() && shared.silent(format) {
+                shared.quiet.store(true, Ordering::Relaxed);
+                shared.opened.store(false, Ordering::Relaxed);
+                shared.refusals.store(0, Ordering::Relaxed);
+                (rescue, playing_since) = (false, None);
+                // Недоигранная тишина не нужна, а колонка, которая её не сыграла, не считается пропавшей.
+                let mut track = shared.track();
+                track.first += track.chunks.len() as u64;
+                track.chunks.clear();
+                track.held = 0;
+            } else if asked.is_none() {
+                asked = hub::ask(path);
+            }
+        }
         if tick % 3 == 0 {
             (wanted, lag, settled) = read_route(path, main);
         }
         // Все внешние колонки ещё просыпаются: пусть пока слышно хотя бы Станцию.
         // Плагин работает, а колонку ещё не видел — значит, она подключилась только что.
-        let new = !settled.is_empty() && shared.born.elapsed() < SETTLE;
+        let new = !settled.is_empty() && shared.waited() < SETTLE;
         let asleep = |o: &Output| settled.get(&o.device).map_or(new, |at| *at > unix_ms());
         let waking = wanted.iter().all(|o| o.device != STATION && asleep(o));
         // Динамик Станции, включённый на подмену, за живую колонку не считаем.
@@ -381,7 +434,7 @@ fn read_route(path: &Path, main: &str) -> (Vec<Output>, u64, HashMap<String, u64
         // Динамик Станции не спит никогда. Заодно непустой список говорит, что плагин на месте.
         settled.insert(STATION.to_owned(), 0);
     }
-    if !outputs.iter().any(|o| o.device == main) {
+    if if main == STATION { outputs.is_empty() } else { outputs.iter().all(|o| o.device != main) } {
         // Колонку, которую выбрало ядро, играем всегда, даже если плагин уже выключен.
         outputs.push(Output { device: main.to_owned(), delay: 0 });
     }
@@ -439,13 +492,81 @@ fn refer(shared: &Shared, format: Format) {
     }
 }
 
+pub fn aplay() -> String {
+    let bin = std::env::var("BT_SPEAKERS_APLAY").unwrap_or_else(|_| "/usr/bin/aplay".into());
+    if Path::new(&bin).exists() { bin } else { "aplay".into() }
+}
+
+/// Процесс не переживёт того, кто его запустил, чем бы тот ни кончился.
+pub fn die_together(command: &mut Command, signal: libc::c_int) {
+    unsafe {
+        command.pre_exec(move || {
+            libc::prctl(libc::PR_SET_PDEATHSIG, signal);
+            Ok(())
+        });
+    }
+}
+
+/// Дольше динамик Станции порцию не держит. Если держит, он завис, и открыть его надо заново.
+pub const HUNG: Duration = Duration::from_secs(2);
+
+/// Закрыть динамик Станции. Убивать `aplay` нельзя: динамик общий для всех программ, и смеситель ALSA (dmix)
+/// остаётся с испорченным состоянием. Тогда следующий, кто откроет динамик, зависает, а с ним и вся Станция.
+/// По SIGINT `aplay` отсоединяется сам.
+pub fn release(child: &mut Child) {
+    let gone = |child: &mut Child| !matches!(child.try_wait(), Ok(None));
+    // Обработчик сигнала появляется не сразу, а без него сигнал — то же убийство.
+    for _ in 0..50 {
+        if gone(child) {
+            return;
+        }
+        if Source::handles(child.id()) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    drop(child.stdin.take());
+    for _ in 0..100 {
+        if gone(child) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Записать целиком, но не ждать дольше `limit`. Канал должен быть неблокирующим.
+pub fn write_within(pipe: &mut ChildStdin, mut data: &[u8], limit: Duration) -> io::Result<()> {
+    let begun = Instant::now();
+    while !data.is_empty() {
+        match pipe.write(data) {
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let left = limit.checked_sub(begun.elapsed()).ok_or(io::ErrorKind::TimedOut)?;
+                let mut poll = libc::pollfd { fd: pipe.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+                unsafe { libc::poll(&mut poll, 1, left.as_millis() as i32 + 1) };
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+pub fn unblock(pipe: &ChildStdin) {
+    unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_WRONLY | libc::O_NONBLOCK) };
+}
+
 /// Порция, которой `aplay` читает звук.
 const PERIOD: Duration = Duration::from_millis(20);
 
 /// Запущенный `aplay`.
 struct Device {
     child: Child,
-    input: ChildStdin,
+    /// Динамик самой Станции.
+    station: bool,
     /// Когда прозвучит следующий отданный байт. None: устройство ещё копит запас и молчит.
     cursor: Option<Instant>,
     /// Сколько накоплено, пока молчит.
@@ -455,6 +576,9 @@ struct Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        if self.station {
+            return release(&mut self.child);
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -462,25 +586,22 @@ impl Drop for Device {
 
 impl Device {
     fn open(device: &str, format: Format) -> io::Result<Self> {
-        let bin = std::env::var("BT_SPEAKERS_APLAY").unwrap_or_else(|_| "/usr/bin/aplay".into());
         let target = if device == STATION { STATION.to_owned() } else { format!("{DIRECT}:DEV={device},PROFILE=a2dp") };
-        let mut command = Command::new(if Path::new(&bin).exists() { &bin } else { "aplay" });
+        let mut command = Command::new(aplay());
         command.args(["-q", "-D", &target, "-t", "raw", "-f", format.name]);
         command.args(["-r", &format.rate.to_string(), "-c", &format.channels.to_string()]);
         command.args(["-B", "240000", "-F", "20000", "-R", &PRIMED.as_micros().to_string()]);
         command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-        // Не переживать раздачу, чем бы она ни кончилась.
-        unsafe {
-            command.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                Ok(())
-            });
-        }
-        let mut child = command.spawn()?;
-        let input = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        let station = device == STATION;
+        die_together(&mut command, if station { libc::SIGINT } else { libc::SIGKILL });
+        let child = command.spawn()?;
+        let input = child.stdin.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
         // В большой канал звук ушёл бы раньше, чем устройство откроется, и время было бы не узнать.
         unsafe { libc::fcntl(input.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
-        let mut opened = Self { child, input, cursor: None, pending: Duration::ZERO, written: 0 };
+        if station {
+            unblock(input);
+        }
+        let mut opened = Self { child, station, cursor: None, pending: Duration::ZERO, written: 0 };
         // Первая страница ложится в канал сразу, вторую примут, только когда устройство открыто.
         opened.write(&vec![0; 8192 / format.frame * format.frame], format)?;
         Ok(opened)
@@ -498,7 +619,8 @@ impl Device {
     }
 
     fn write(&mut self, data: &[u8], format: Format) -> io::Result<()> {
-        self.input.write_all(data)?;
+        let input = self.child.stdin.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+        if self.station { write_within(input, data, HUNG)? } else { input.write_all(data)? }
         self.written += data.len();
         let time = format.time(data.len());
         match &mut self.cursor {
@@ -530,6 +652,11 @@ fn play(shared: &Shared, name: &str, format: Format, stop: &AtomicBool, delay: &
     let mut retry = Duration::from_millis(100);
     let mut next = 0;
     while !stop.load(Ordering::Relaxed) {
+        if shared.quiet.load(Ordering::Relaxed) {
+            device = None;
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
         // Открываем заранее, ещё до начала звука: на это уходит заметное время.
         let Some(open) = device.as_mut() else {
             match Device::open(name, format) {

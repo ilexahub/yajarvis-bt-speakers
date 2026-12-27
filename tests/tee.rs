@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Mutex, MutexGuard},
-    thread::sleep,
+    thread::{self, sleep},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -39,22 +39,54 @@ fn at(us: i64) {
 fn fake_aplay() {
     let Ok(args) = std::env::var("FAKE_ARGS") else { return };
     let args: Vec<&str> = args.split(' ').collect();
-    let value = |key: &str| args[args.iter().position(|a| *a == key).unwrap() + 1];
+    let find = |key: &str| args.iter().position(|a| *a == key).map(|i| args[i + 1]);
+    let value = |key: &str| find(key).unwrap();
     let name = value("-D").trim_start_matches("bluealsa_direct:DEV=").trim_end_matches(",PROFILE=a2dp").replace(':', "");
-    let primed: i64 = value("-R").parse().unwrap();
+    let primed: i64 = find("-R").map_or(100_000, |v| v.parse().unwrap());
     sleep(Duration::from_millis(90));
     let dir = std::env::var("FAKE_LOG").unwrap();
     let is = |state: &str| Path::new(&format!("{dir}/{state}_{name}")).exists();
     if is("gone") {
         std::process::exit(1);
     }
+    // BlueALSA пускает на колонку только один поток.
+    let lock = fs::File::create(format!("{dir}/lock_{name}")).unwrap();
+    if name != "default" && unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        std::process::exit(1);
+    }
     if is("slow") {
         sleep(Duration::from_millis(1000));
+    }
+    fs::write(format!("{dir}/pid_{name}"), std::process::id().to_string()).unwrap();
+    if ["MALLOC_ARENA_MAX", "LD_PRELOAD", "LD_LIBRARY_PATH"].iter().any(|key| std::env::var_os(key).is_some()) {
+        fs::write(format!("{dir}/dirty"), "").unwrap();
+    }
+    // Смеситель динамика Станции общий: кто его занял, обязан отсоединиться сам, по SIGINT или с концом звука.
+    let attached = format!("{dir}/attached_{}", std::process::id());
+    if name == "default" {
+        extern "C" fn detach(_: libc::c_int) {
+            unsafe {
+                libc::unlink(ATTACHED.load(std::sync::atomic::Ordering::Relaxed));
+                libc::_exit(1);
+            }
+        }
+        let path = std::ffi::CString::new(attached.clone()).unwrap().into_raw();
+        ATTACHED.store(path, std::sync::atomic::Ordering::Relaxed);
+        fs::write(&attached, "").unwrap();
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            unsafe { libc::signal(signal, detach as *const () as libc::sighandler_t) };
+        }
+        // Смеситель испорчен: первый, кто открыл динамик, висит, пока его не попросят уйти.
+        if fs::remove_file(format!("{dir}/hung_{name}")).is_ok() {
+            loop {
+                sleep(Duration::from_secs(1));
+            }
+        }
     }
     let mut log = fs::OpenOptions::new().append(true).create(true).open(format!("{dir}/{name}")).unwrap();
     let mut waiting: Vec<u32> = vec![];
     let mut tail: Option<i64> = None;
-    let mut chunk = vec![0; 960 * 4];
+    let mut chunk = vec![0; 960 * 2 * value("-c").parse::<usize>().unwrap()];
     let mut input = std::io::stdin().lock();
     while input.read_exact(&mut chunk).is_ok() {
         if is("gone") {
@@ -79,7 +111,11 @@ fn fake_aplay() {
             at(*t - 240_000);
         }
     }
+    // Звук кончился: `aplay` сначала доигрывает то, что уже принял.
+    at(tail.unwrap_or(now_us() + 50_000));
+    let _ = fs::remove_file(attached);
 }
+static ATTACHED: std::sync::atomic::AtomicPtr<libc::c_char> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 /// Обработчики сигналов общие на весь процесс, поэтому тесты идут по одному.
 static ONE: Mutex<()> = Mutex::new(());
@@ -136,6 +172,17 @@ impl Lab {
 }
 impl Drop for Lab {
     fn drop(&mut self) {
+        // Ни один проигрыватель динамика не убит: каждый отсоединился сам.
+        let left = || fs::read_dir(&self.dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("attached_")).count();
+        for _ in 0..100 {
+            if left() == 0 {
+                break;
+            }
+            sleep(Duration::from_millis(10));
+        }
+        if !thread::panicking() {
+            assert_eq!(left(), 0, "проигрыватель динамика Станции убит");
+        }
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -465,4 +512,325 @@ fn voice_comes_at_once_and_stops_at_once() {
     assert!(tee.wait().unwrap().success());
     assert_eq!(lab.heard(SECOND).len(), before);
     assert!(Path::new(&lab.dir).exists());
+}
+
+impl Lab {
+    fn bin() -> String {
+        std::env::var("BT_SPEAKERS_BIN").unwrap_or(env!("CARGO_BIN_EXE_bt-speakers").into())
+    }
+    /// Настройки, которые на Станции берутся из прошивки.
+    fn env<'a>(&self, command: &'a mut Command) -> &'a mut Command {
+        let file = |name: &str| self.dir.join(name);
+        command.env("BT_SPEAKERS_APLAY", file("aplay")).env("BT_SPEAKERS_REF", file("ref")).env("BT_SPEAKERS_LOG", file("log"));
+        command.env("BT_SPEAKERS_PLAYER_LOG", file("mediad.log")).env("TMPDIR", &self.dir)
+    }
+    /// Запись в журнале проигрывателя Алисы.
+    fn player(&self, line: &str) {
+        let ms = now_us() / 1000;
+        let time = format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000 % 24, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
+        let line = format!("[1:2] [2026-12-27 {time}] [media] [info] [player.cpp:1] {line}\n");
+        fs::OpenOptions::new().append(true).create(true).open(self.dir.join("mediad.log")).unwrap().write_all(line.as_bytes()).unwrap();
+    }
+    fn hub(&self) -> Hub {
+        let mut command = Command::new(Self::bin());
+        command.env("BT_SPEAKERS_HOLD_MS", "6000");
+        let child = self.env(command.arg("hub").current_dir(&self.dir)).spawn().unwrap();
+        while !self.dir.join("alice.sock").exists() {
+            sleep(Duration::from_millis(5));
+        }
+        Hub(child)
+    }
+    /// Процесс Алисы, который открыл устройство: оболочка с её аргументом и переменной, как после `popen` в ALSA.
+    /// `kind` — что об этом звуке запишет в журнал её проигрыватель.
+    fn alice(&self, arg: &str, kind: &str, sound: &str) -> Child {
+        let script = format!(
+            "[ -z '{sound}' ] || exec 5<'{sound}'; {} alice {} 48000 2 S16_LE; exit $?",
+            Self::bin(),
+            self.dir.join("outputs.json").display()
+        );
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", &script, "maind", arg]).env("MALLOC_ARENA_MAX", "2").env("LD_LIBRARY_PATH", ":/libs").stdin(Stdio::piped());
+        let child = self.env(&mut command).spawn().unwrap();
+        if !kind.is_empty() {
+            self.player(&format!("[{kind} mark=T{}] State changed from GST_STATE_READY to GST_STATE_PAUSED", child.id()));
+        }
+        child
+    }
+    /// Процесс, который сейчас держит устройство.
+    fn holder(&self, device: &str) -> Option<String> {
+        let pid = fs::read_to_string(self.dir.join(format!("pid_{}", device.replace(':', "")))).ok()?;
+        fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z ")).then_some(pid)
+    }
+    fn wait_holder(&self, device: &str) -> String {
+        for _ in 0..100 {
+            if let Some(pid) = self.holder(device) {
+                return pid;
+            }
+            sleep(Duration::from_millis(10));
+        }
+        panic!("{device} никто не занял: {}", self.log());
+    }
+    fn log(&self) -> String {
+        fs::read_to_string(self.dir.join("log")).unwrap_or_default()
+    }
+}
+
+struct Hub(Child);
+impl Drop for Hub {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Алиса останавливает музыку, как только на колонке начинается звук. Поэтому колонка занята ещё до трека,
+/// и до самого конца её держит один и тот же процесс: между треками, на паузе, при смене трека.
+#[test]
+fn alice_keeps_the_speaker_between_tracks() {
+    let lab = Lab::new("alice");
+    lab.route(&[(MAIN, 0)]);
+    let _hub = lab.hub();
+    // Колонка занята ещё до первого трека: «дальше» Алиса выполняет молча, и потом было бы поздно.
+    let early = lab.wait_holder(MAIN);
+
+    // Ответ и трек готовятся почти одновременно, трек начинается после ответа.
+    let mut voice = lab.alice("--mediad", "voice", "");
+    sleep(Duration::from_millis(140));
+    let mut first = lab.alice("--mediad", "audio stream=1", "");
+    let speech = voice.stdin.take().unwrap();
+    std::thread::spawn(move || { let mut speech = speech; speech.write_all(&frames(5_000_000, 60_000)) });
+    let holder = lab.wait_holder(MAIN);
+    assert_eq!(holder, early);
+    assert!(voice.wait().unwrap().success());
+    let mut input = first.stdin.take().unwrap();
+    let begin = now_us();
+    input.write_all(&frames(0, 4 * 48_000)).unwrap();
+    let ahead = 4000 - (now_us() - begin) / 1000;
+    let zero = lab.heard(MAIN).iter().find(|(_, tag)| *tag > 0).unwrap().0;
+    eprintln!("трек зазвучал через {} мс, Алиса опережает звук на {ahead} мс", (zero - begin) / 1000);
+    assert!(zero - begin < 600_000 && ahead < 700);
+
+    // Пауза, продолжение, следующий трек готов заранее.
+    sleep(Duration::from_millis(5000));
+    assert_eq!(lab.holder(MAIN).as_ref(), Some(&holder), "на паузе колонка отпущена: {}", lab.log());
+    input.write_all(&frames(500_000, 2 * 48_000)).unwrap();
+    let mut second = lab.alice("--mediad", "audio stream=2", "");
+    drop(input);
+    let closing = now_us();
+    assert!(first.wait().unwrap().success());
+    assert!(now_us() - closing < 400_000, "Алиса ждёт закрытия {} мс", (now_us() - closing) / 1000);
+    let mut input = second.stdin.take().unwrap();
+    input.write_all(&frames(1_000_000, 3 * 48_000)).unwrap();
+    assert_eq!(lab.holder(MAIN).as_ref(), Some(&holder));
+    drop(input);
+    assert!(second.wait().unwrap().success());
+    sleep(Duration::from_millis(1000));
+
+    let heard = lab.heard(MAIN);
+    timeline(MAIN, &heard, 1..4 * 48_000);
+    timeline(MAIN, &heard, 500_001..500_000 + 2 * 48_000);
+    timeline(MAIN, &heard, 1_000_001..1_000_000 + 3 * 48_000);
+    assert!(heard.iter().all(|(_, tag)| *tag < 5_000_000), "голос ушёл на колонку");
+    let station = lab.heard("default");
+    assert!(station.iter().all(|(_, tag)| *tag > 5_000_000), "музыка попала на Станцию");
+    assert!(station[0].1 <= 5_000_960 && station.last().unwrap().1 > 5_058_000);
+    // Музыка кончилась: колонка снова свободна.
+    sleep(Duration::from_millis(6000));
+    assert!(lab.holder(MAIN).is_none(), "колонка не отпущена: {}", lab.log());
+    assert!(!lab.dir.join("dirty").exists(), "переменные Алисы достались проигрывателю");
+}
+
+/// Пока Алиса играет, ответ Джарвиса звучит на Станции. На паузе колонка достаётся ему сразу.
+#[test]
+fn alice_gives_the_speaker_to_jarvis_only_when_silent() {
+    let lab = Lab::new("guest");
+    lab.route(&[(MAIN, 0)]);
+    let _hub = lab.hub();
+    let mut alice = lab.alice("--mediad", "audio stream=1", "");
+    let holder = lab.wait_holder(MAIN);
+    let mut input = alice.stdin.take().unwrap();
+    // Колонка принимает один поток: пока её держит музыка, второй не открыть.
+    let answer = |first: u32| {
+        let mut tee = lab.tee("a2dp");
+        let begin = now_us();
+        tee.stdin.take().unwrap().write_all(&frames(first, 96_000)).unwrap();
+        assert!(tee.wait().unwrap().success());
+        begin
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| input.write_all(&frames(0, 6 * 48_000)).unwrap());
+        sleep(Duration::from_millis(1500));
+        answer(2_000_000);
+    });
+    assert_eq!(lab.holder(MAIN).as_ref(), Some(&holder), "музыку прервали: {}", lab.log());
+    sleep(Duration::from_millis(1200));
+    timeline(MAIN, &lab.heard(MAIN), 1..6 * 48_000);
+    assert!(lab.heard("default").iter().any(|(_, tag)| *tag > 2_000_000), "ответа поверх музыки не слышно");
+
+    let begin = answer(3_000_000);
+    let heard = lab.heard(MAIN);
+    let first = heard.iter().find(|(_, tag)| *tag > 3_000_000).expect("ответа нет на колонке");
+    eprintln!("Джарвис на колонке через {} мс с кадра {}", (first.0 - begin) / 1000, first.1 - 3_000_000);
+    assert!(first.1 <= 3_000_960 && first.0 - begin < 900_000);
+    assert!(lab.log().contains("уступлена Джарвису"));
+    drop(input);
+    alice.wait().unwrap();
+}
+
+/// Голос, сигналы, таймеры и всё непонятное остаются на Станции, даже когда подключена колонка.
+#[test]
+fn alice_speaks_from_the_station() {
+    let lab = Lab::new("speech");
+    lab.route(&[(MAIN, 0)]);
+    let _hub = lab.hub();
+    fs::write(lab.dir.join("timer.opus"), "").unwrap();
+    let sound = lab.dir.join("timer.opus").display().to_string();
+    let cases = [("--mediad", "voice", "", 400), ("--mediad", "", sound.as_str(), 400), ("--platformd", "", "", 400), ("--mediad", "", "", 1500)];
+    for (i, (arg, kind, sound, limit)) in cases.into_iter().enumerate() {
+        let first = i as u32 * 200_000;
+        let mut alice = lab.alice(arg, kind, sound);
+        let begin = now_us();
+        alice.stdin.take().unwrap().write_all(&frames(first, 48_000)).unwrap();
+        assert!(alice.wait().unwrap().success());
+        let heard: Vec<_> = lab.heard("default").into_iter().filter(|(_, tag)| *tag > i64::from(first)).collect();
+        let late = (heard[0].0 - begin) / 1000;
+        eprintln!("{arg} «{kind}» {}: звук через {late} мс", if sound.is_empty() { "" } else { "с файлом" });
+        assert!(heard[0].1 <= i64::from(first) + 960 && late < limit);
+        assert!(heard.last().unwrap().1 > i64::from(first) + 46_000);
+    }
+    assert!(lab.heard(MAIN).is_empty());
+}
+
+/// Что бы ни случилось, Алиса продолжает писать, а музыка слышна: держателя нет, он упал посреди трека,
+/// колонку отключили и подключили.
+#[test]
+fn alice_never_falls_silent() {
+    let lab = Lab::new("rescue");
+    lab.route(&[(MAIN, 0)]);
+    let mut alice = lab.alice("--mediad", "audio stream=1", "");
+    alice.stdin.take().unwrap().write_all(&frames(0, 96_000)).unwrap();
+    assert!(alice.wait().unwrap().success());
+    timeline("default", &lab.heard("default"), 1..90_000);
+
+    let hub = lab.hub();
+    let mut alice = lab.alice("--mediad", "audio stream=2", "");
+    let mut input = alice.stdin.take().unwrap();
+    let begin = now_us();
+    std::thread::scope(|s| {
+        s.spawn(|| input.write_all(&frames(1_000_000, 10 * 48_000)).unwrap());
+        sleep(Duration::from_millis(2500));
+        lab.route(&[]);
+        sleep(Duration::from_millis(2500));
+        lab.route(&[(MAIN, 0)]);
+        sleep(Duration::from_millis(2500));
+        drop(hub);
+    });
+    let took = (now_us() - begin) / 1000;
+    assert!((8_500..11_500).contains(&took), "10 с музыки приняты за {took} мс");
+    drop(input);
+    assert!(alice.wait().unwrap().success());
+    let mut all: Vec<_> = lab.heard("default").into_iter().chain(lab.heard(MAIN)).filter(|(_, tag)| *tag > 1_000_000).collect();
+    all.sort();
+    let hole = all.windows(2).map(|w| w[1].0 - w[0].0).max().unwrap() / 1000;
+    eprintln!("самая длинная дыра {hole} мс, последний кадр {}\n{}", all.last().unwrap().1 - 1_000_000, lab.log());
+    assert!(hole < 900 && all.last().unwrap().1 > 1_000_000 + 10 * 48_000 - 4_000);
+    assert!(lab.heard(MAIN).iter().any(|(_, tag)| *tag > 1_000_000));
+}
+
+/// Динамик завис (его испортил кто-то другой): Алиса не должна зависнуть вместе с ним, а динамик оживает.
+#[test]
+fn alice_survives_a_hung_station() {
+    let lab = Lab::new("hung");
+    lab.route(&[]);
+    lab.set("hung", "default");
+    let mut alice = lab.alice("--mediad", "voice", "");
+    let mut input = alice.stdin.take().unwrap();
+    let begin = now_us();
+    input.write_all(&frames(0, 5 * 48_000)).unwrap();
+    drop(input);
+    alice.wait().unwrap();
+    let took = (now_us() - begin) / 1000;
+    let heard = lab.heard("default");
+    eprintln!("5 с речи заняли {took} мс, прозвучало {} порций\n{}", heard.len(), lab.log());
+    assert!(took < 9_000 && heard.len() > 100);
+}
+
+/// Плагин включили посреди трека, или колонку подключили позже. Занять её сейчас — значит оборвать музыку,
+/// поэтому она доигрывает на Станции, а после паузы продолжается на колонке.
+#[test]
+fn alice_moves_to_the_speaker_after_a_pause() {
+    let lab = Lab::new("late");
+    lab.route(&[(MAIN, 0)]);
+    lab.player("[audio stream=1 mark=Old] Notification: Start");
+    let _hub = lab.hub();
+    sleep(Duration::from_millis(800));
+    assert!(lab.holder(MAIN).is_none(), "музыка на Станции оборвана");
+
+    // «Дальше»: новый трек начинается сразу, без ответа.
+    let mut alice = lab.alice("--mediad", "audio stream=2", "");
+    lab.player("[audio stream=2 mark=New] Notification: Start");
+    lab.player("[audio stream=1 mark=Old] Notification: End");
+    let mut input = alice.stdin.take().unwrap();
+    input.write_all(&frames(0, 2 * 48_000)).unwrap();
+    assert!(lab.holder(MAIN).is_none(), "музыка на Станции оборвана: {}", lab.log());
+    lab.player("[audio stream=2 mark=New] Notification: Paused");
+    sleep(Duration::from_millis(4500));
+    let holder = lab.wait_holder(MAIN);
+    lab.player("[audio stream=2 mark=New] Notification: Resumed");
+    input.write_all(&frames(500_000, 3 * 48_000)).unwrap();
+    drop(input);
+    assert!(alice.wait().unwrap().success());
+    sleep(Duration::from_millis(700));
+    assert_eq!(lab.holder(MAIN).as_ref(), Some(&holder));
+    timeline("default", &lab.heard("default"), 1..90_000);
+    timeline(MAIN, &lab.heard(MAIN), 500_001..500_000 + 3 * 48_000);
+    eprintln!("{}", lab.log());
+}
+
+/// Музыка Джарвиса на паузе, а его поток открыт: пустой (ядро 0.11.7) или с тишиной (новее). Алисе колонка
+/// достаётся раньше, чем она включит трек, а продолжение музыки Джарвиса звучит с самого начала.
+#[test]
+fn jarvis_lends_the_speaker_while_paused() {
+    for silence in [false, true] {
+        let lab = Lab::new(if silence { "zeros" } else { "empty" });
+        lab.route(&[(MAIN, 0)]);
+        let _hub = lab.hub();
+        lab.wait_holder(MAIN);
+        let mut tee = lab.tee("a2dp");
+        let mut music = tee.stdin.take().unwrap();
+        feed(&mut music, 0, 2000);
+        let zeros = |music: &mut std::process::ChildStdin, ms: i64| {
+            let begin = now_us();
+            for k in 0..ms / 20 {
+                at(begin + k * 20_000);
+                if silence {
+                    music.write_all(&[0; 960 * 4]).unwrap();
+                }
+            }
+        };
+        zeros(&mut music, 2600);
+        assert_eq!(lab.log().matches("занята").count(), 2, "Алисе не вернули колонку: {}", lab.log());
+        let holder = lab.wait_holder(MAIN);
+        let mut alice = lab.alice("--mediad", "audio stream=1", "");
+        let mut input = alice.stdin.take().unwrap();
+        thread::scope(|s| {
+            s.spawn(|| input.write_all(&frames(1_000_000, 2 * 48_000)).unwrap());
+            zeros(&mut music, 2600);
+        });
+        assert_eq!(lab.holder(MAIN), Some(holder), "{}", lab.log());
+        drop(input);
+        alice.wait().unwrap();
+        zeros(&mut music, 600);
+        let begin = now_us();
+        feed(&mut music, 200_000, 2000);
+        drop(music);
+        assert!(tee.wait().unwrap().success());
+        let heard = lab.heard(MAIN);
+        timeline(MAIN, &heard, 1_000_001..1_000_000 + 2 * 48_000);
+        let first = heard.iter().find(|(_, tag)| (200_001..1_000_000).contains(tag)).expect("музыка Джарвиса не продолжилась");
+        eprintln!("тишина нулями: {silence}; Джарвис продолжил через {} мс с кадра {}", (first.0 - begin) / 1000, first.1 - 200_000);
+        assert!(lab.heard("default").is_empty(), "Станция вмешалась зря");
+        assert!(first.1 <= 200_960 && first.0 - begin < 1_000_000);
+        timeline(MAIN, &heard, 200_001..200_000 + 90_000);
+    }
 }
