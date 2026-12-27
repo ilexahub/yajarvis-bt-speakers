@@ -15,7 +15,10 @@ use std::{
     fs,
     io::{self, Read, Seek, Write},
     mem::ManuallyDrop,
-    os::fd::{AsRawFd, FromRawFd},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::MetadataExt,
+    },
     path::Path,
     process::{Child, Command, Stdio},
     thread,
@@ -191,6 +194,70 @@ impl Stream<'_> {
     }
 }
 
+/// Просьбы, которые расслышала Алиса. Она пишет их в свой журнал, прошивка сменяет его через каждые 100 КБ.
+pub struct Phrases {
+    path: String,
+    file: u64,
+    read: u64,
+    /// Недописанная строка. Байты: чтение могло оборваться посреди буквы.
+    rest: Vec<u8>,
+}
+
+impl Phrases {
+    /// Сказанное раньше не читаем.
+    pub fn new() -> Self {
+        let path = std::env::var("BT_SPEAKERS_ALICE_LOG").unwrap_or_else(|_| "/data/quasar/daemons_logs/maind.log".into());
+        let mut new = Self { path, file: 0, read: 0, rest: vec![] };
+        new.skip();
+        new
+    }
+
+    pub fn skip(&mut self) {
+        let meta = fs::metadata(&self.path);
+        (self.file, self.read) = meta.map_or((0, 0), |m| (m.ino(), m.len()));
+        self.rest.clear();
+    }
+
+    pub fn next(&mut self) -> Vec<String> {
+        let Ok(mut file) = fs::File::open(&self.path) else { return vec![] };
+        let Ok(meta) = file.metadata() else { return vec![] };
+        if meta.ino() != self.file || meta.len() < self.read {
+            (self.file, self.read) = (meta.ino(), 0);
+            self.rest.clear();
+        }
+        if meta.len() == self.read || file.seek(io::SeekFrom::Start(self.read)).is_err() {
+            return vec![];
+        }
+        self.read += file.read_to_end(&mut self.rest).unwrap_or(0) as u64;
+        let whole = self.rest.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let lines: Vec<u8> = self.rest.drain(..whole).collect();
+        let lines = String::from_utf8_lossy(&lines);
+        let phrase = |line: &str| Some(line.split_once("onAliceStateChanged: BUSY, recognizedPhrase='")?.1.trim_end().strip_suffix('\'')?.to_owned());
+        lines.lines().filter_map(phrase).collect()
+    }
+}
+
+/// Поставить музыку Алисы на паузу. Просим её саму, через канал, по которому с ней говорит и ядро:
+/// CANCEL_DIALOG_AND_CLEAR_QUEUE очищает её звуковую очередь, и «Алиса, продолжи» потом работает.
+pub async fn pause() -> io::Result<()> {
+    const CLEAR_QUEUE: u8 = 6;
+    let field = |number: u8, body: &[u8]| [&[number << 3 | 2, body.len() as u8], body].concat();
+    let remote = [field(7, b"AliceCapability"), field(8, &[1 << 3, CLEAR_QUEUE])].concat();
+    // Поля 252 и 253 конверта: сам вызов и его вид, 210.
+    let message = [&[0xe2, 0x0f, remote.len() as u8], remote.as_slice(), &[0xe8, 0x0f, 0xd2, 0x01]].concat();
+    let address = std::env::var("BT_SPEAKERS_QUASAR").unwrap_or_else(|_| "127.0.0.1:9875".into());
+    tokio::task::spawn_blocking(move || {
+        let address = address.parse().map_err(|_| io::ErrorKind::InvalidInput)?;
+        let mut stream = std::net::TcpStream::connect_timeout(&address, Duration::from_millis(400))?;
+        stream.set_write_timeout(Some(Duration::from_millis(400)))?;
+        stream.write_all(&[&(message.len() as u32).to_le_bytes(), message.as_slice()].concat())?;
+        // Оборванное сразу соединение она может не успеть прочитать.
+        thread::sleep(Duration::from_millis(50));
+        Ok(())
+    })
+    .await?
+}
+
 /// Запустить держателя колонки. Без плагина он не живёт.
 pub fn hub() -> io::Result<Child> {
     let mut command = Command::new(std::env::current_exe()?);
@@ -323,6 +390,30 @@ mod tests {
         // Общая с Джарвисом переменная ничего не говорит.
         assert_eq!(found(&mediad, &env("MALLOC_ARENA_MAX=1")), None);
         assert_eq!(found(&env("LD_PRELOAD=/a A=b:c"), &jarvis), None);
+    }
+
+    #[test]
+    fn hears_what_alice_was_told() {
+        let path = std::env::temp_dir().join(format!("bt-phrases-{}", std::process::id()));
+        let line = |state: &str, phrase: &str| format!("[7:8] [2026-12-27 14:44:47.044] [sdk] [info] [alice_state_machine.cpp:414] onAliceStateChanged: {state}, recognizedPhrase='{phrase}'\n");
+        fs::write(&path, line("BUSY", "сказано раньше")).unwrap();
+        let size = fs::metadata(&path).unwrap();
+        let mut phrases = Phrases { path: path.display().to_string(), file: size.ino(), read: size.len(), rest: vec![] };
+        assert!(phrases.next().is_empty());
+        let mut file = fs::File::options().append(true).open(&path).unwrap();
+        let text = line("LISTENING", "не до конца") + &line("BUSY", "Режим Яндекс");
+        let (head, tail) = text.as_bytes().split_at(text.len() - 9);
+        file.write_all(head).unwrap();
+        assert!(phrases.next().is_empty(), "строка ещё не дописана");
+        file.write_all(tail).unwrap();
+        assert_eq!(phrases.next(), ["Режим Яндекс"]);
+        // Журнал сменился.
+        fs::rename(&path, path.with_extension("1")).unwrap();
+        fs::write(&path, line("BUSY", "Дальше")).unwrap();
+        assert_eq!(phrases.next(), ["Дальше"]);
+        assert!(phrases.next().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("1"));
     }
 
     #[test]

@@ -270,6 +270,8 @@ struct Lab {
     plugin: Peer,
     alsa: Option<Child>,
     pairable: Arc<Mutex<bool>>,
+    /// Что сказали Алисе.
+    asked: Arc<Mutex<Vec<Vec<u8>>>>,
     _keep: (Child, Child, Connection),
 }
 
@@ -324,6 +326,17 @@ impl Lab {
         let script = format!("#!/bin/sh\necho \"$MALLOC_ARENA_MAX $*\" >> {0}/checks\n[ ! -e {0}/mute ]\n", dir.display());
         std::fs::write(&aplay, script).unwrap();
         std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Канал, по которому с Алисой говорят другие программы Станции.
+        let quasar = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let asked = Arc::new(Mutex::new(vec![]));
+        let (listener, log) = (quasar.try_clone().unwrap(), asked.clone());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut frame = vec![];
+                let _ = std::io::Read::read_to_end(&mut stream, &mut frame);
+                log.lock().unwrap().push(frame);
+            }
+        });
         let bin = std::env::var("BT_SPEAKERS_BIN").unwrap_or(env!("CARGO_BIN_EXE_bt-speakers").into());
         let mut child = Command::new(bin)
             .current_dir(&dir)
@@ -334,6 +347,10 @@ impl Lab {
             .env("BT_SPEAKERS_ASOUND", dir.join("station.conf"))
             .env("BT_SPEAKERS_ALSA_MAIN", dir.join("main.conf"))
             .env("BT_SPEAKERS_APLAY", dir.join("aplay"))
+            .env("BT_SPEAKERS_LOG", dir.join("log"))
+            .env("BT_SPEAKERS_ALICE_LOG", dir.join("maind.log"))
+            .env("BT_SPEAKERS_SOLOIST", dir.join("soloist"))
+            .env("BT_SPEAKERS_QUASAR", quasar.local_addr().unwrap().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -355,7 +372,7 @@ impl Lab {
         assert_eq!(init["tools"][0]["type"], "function");
         assert_eq!(init["tools"][0]["name"], "bluetooth_speaker");
         assert!(init["tools"][0]["parameters"].is_object());
-        Self { dir, world, said, plugin, alsa, pairable, _keep: (bus, child, mock) }
+        Self { dir, world, said, plugin, alsa, pairable, asked, _keep: (bus, child, mock) }
     }
 
     async fn command(&self, text: &str) -> Value {
@@ -709,9 +726,7 @@ async fn moves_the_music_of_alice() {
     if !may_mount() {
         return;
     }
-    let mut maind = Command::new("/bin/sh");
-    maind.arg0("/system/vendor/quasar/maind").args(["-c", "while :; do sleep 1; done", "--mediad"]).env("MALLOC_ARENA_MAX", "2");
-    let maind = maind.kill_on_drop(true).spawn().unwrap();
+    let maind = fake_alice();
     let configure = async |on: bool| {
         lab.plugin.call("configure", json!({"alice_music": on}), Duration::from_secs(5)).await.unwrap();
     };
@@ -761,4 +776,101 @@ async fn moves_the_music_of_alice() {
     lab.alice_moved(false).await;
     lab.plugin.call("uninstall", Value::Null, Duration::from_secs(5)).await.unwrap();
     lab.alice_moved(false).await;
+}
+
+/// Проигрыватель Алисы: по нему плагин видит, что она работает, и узнаёт её звук.
+fn fake_alice() -> Child {
+    let mut maind = Command::new("/bin/sh");
+    maind.arg0("/system/vendor/quasar/maind").args(["-c", "while :; do sleep 1; done", "--mediad"]).env("MALLOC_ARENA_MAX", "2");
+    maind.kill_on_drop(true).spawn().unwrap()
+}
+
+/// «Переключись на Spotify» и «переключись на Алису»: голосом, через ассистента и через сам Soloist.
+#[tokio::test]
+async fn switches_between_alice_and_spotify() {
+    let lab = Lab::start(true).await;
+    if !may_mount() {
+        return;
+    }
+    let _maind = fake_alice();
+    let configure = async |on: bool| {
+        lab.plugin.call("configure", json!({"alice_music": on}), Duration::from_secs(5)).await.unwrap();
+    };
+    configure(true).await;
+    lab.command("подключи колонку jbl flip 5").await;
+    lab.alice_moved(true).await;
+
+    // Spotify на Станции нет: честно говорим об этом, но музыку Алисы отключаем и ставим на паузу.
+    assert!(lab.command("переключись на спотифай").await.as_str().unwrap().contains("Spotify на этой Станции не нашёл"));
+    lab.alice_moved(false).await;
+    let pause = b"\x1c\0\0\0\xe2\x0f\x15\x3a\x0fAliceCapability\x42\x02\x08\x06\xe8\x0f\xd2\x01";
+    assert_eq!(*lab.asked.lock().unwrap(), [pause.to_vec()]);
+    let status = lab.panel("status", "", "").await["message"].as_str().unwrap().to_owned();
+    assert!(status.contains("отключена голосом"), "{status}");
+
+    let soloist = lab.dir.join("soloist");
+    for dir in ["bin", "scripts", "data/requests"] {
+        std::fs::create_dir_all(soloist.join(dir)).unwrap();
+    }
+    let root = soloist.display();
+    std::fs::write(soloist.join("bin/soloist-cli"), format!("echo \"$*\" >> {root}/calls; echo \"$2\" > {root}/data/requests/mode_state\n")).unwrap();
+    std::fs::write(soloist.join("scripts/control.sh"), format!("echo \"$*\" >> {root}/calls\n")).unwrap();
+    let calls = async |want: &str| {
+        for _ in 0..50 {
+            if std::fs::read_to_string(soloist.join("calls")).unwrap_or_default() == want {
+                return std::fs::remove_file(soloist.join("calls")).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("Soloist: {:?}, а нужно {want:?}", std::fs::read_to_string(soloist.join("calls")));
+    };
+
+    assert_eq!(lab.command("Джарвис, переключись на Алису").await, "Готово, на колонку снова идёт музыка Яндекса. Можно включать.");
+    calls("mode yandex\npause\n").await;
+    lab.alice_moved(true).await;
+    assert_eq!(lab.asked.lock().unwrap().len(), 1, "Алису ставить на паузу не нужно");
+
+    let answer = lab.tool(json!({"action": "music", "source": "spotify"})).await;
+    assert!(answer.starts_with("Переключаю на Spotify."), "{answer}");
+    calls("mode spotify\nplay\n").await;
+    lab.alice_moved(false).await;
+    assert_eq!(lab.asked.lock().unwrap().len(), 2);
+    // Колонку по-прежнему держит тот же процесс, но музыку Алисы на неё не пускает.
+    let route: Value = serde_json::from_slice(&std::fs::read(lab.dir.join("outputs.json")).unwrap()).unwrap();
+    assert_eq!(route["alice_off"], true);
+    assert!(lab.dir.join("alice.sock").exists());
+
+    // «Алиса, режим Яндекс» и «Алиса, режим Спотифай» Soloist выполняет сам, а мы следуем за ним.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    std::fs::write(soloist.join("data/requests/mode_state"), "yandex\n").unwrap();
+    lab.alice_moved(true).await;
+    std::fs::write(soloist.join("data/requests/mode_state"), "spotify\n").unwrap();
+    lab.alice_moved(false).await;
+
+    // Сказали самой Алисе. Она включит музыку примерно через секунду, и к этому времени всё должно быть готово.
+    let tell_alice = |text: &str| {
+        let line = format!("[7:8] [2026-12-27 14:44:47.044] [sdk] [info] [a.cpp:414] onAliceStateChanged: BUSY, recognizedPhrase='{text}'\n");
+        let mut log = std::fs::File::options().append(true).create(true).open(lab.dir.join("maind.log")).unwrap();
+        std::io::Write::write_all(&mut log, line.as_bytes()).unwrap();
+    };
+    let begin = tokio::time::Instant::now();
+    tell_alice("Переключи музыку на яндекс музыку");
+    lab.alice_moved(true).await;
+    let took = begin.elapsed().as_millis();
+    eprintln!("музыка Алисы готова идти на колонку через {took} мс");
+    assert!(took < 900);
+    calls("mode yandex\npause\n").await;
+    tell_alice("Включи группу алиса");
+    tell_alice("Переключи музыку на спотифай");
+    lab.alice_moved(false).await;
+    calls("mode spotify\nplay\n").await;
+    assert_eq!(lab.asked.lock().unwrap().len(), 3);
+
+    // Перемена в настройках важнее сказанного раньше.
+    configure(false).await;
+    configure(true).await;
+    lab.alice_moved(true).await;
+    assert_eq!(lab.command("отключи музыку алисы").await, "Музыку Яндекса на колонку больше не вывожу.");
+    lab.alice_moved(false).await;
+    assert!(!soloist.join("calls").exists(), "Soloist трогать не просили");
 }

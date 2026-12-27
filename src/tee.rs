@@ -36,6 +36,8 @@ pub struct Route {
     /// Процесс плагина: если его больше нет, раздачу прекращаем.
     pub pid: u32,
     pub outputs: Vec<Output>,
+    /// Музыку Алисы на колонку не пускать.
+    pub alice_off: bool,
     /// Подключённые колонки и время, когда они проснутся, мс Unix-времени. 0 — давно подключена.
     pub settled: HashMap<String, u64>,
 }
@@ -246,6 +248,20 @@ impl Source {
 
 fn share(input: &mut impl Read, route: &str, main: &str, format: Format) {
     let source = Source::new();
+    // Колонку держит музыка Алисы: отдаём звук ей, там его смешают.
+    if main != STATION
+        && format.name == "S16_LE"
+        && let Some(mut hub) = hub::join(Path::new(route), format.rate, format.channels)
+    {
+        loop {
+            match hub::answered(&mut hub) {
+                Some(true) => return,
+                Some(false) => break,
+                None if source.interrupted() => return,
+                None => {}
+            }
+        }
+    }
     let shared = Arc::new(Shared::new(main == STATION));
     let main = if main == STATION { main.to_owned() } else { main.to_uppercase() };
     let (watch, path) = (shared.clone(), route.to_owned());
@@ -364,7 +380,8 @@ fn supervise(shared: &Arc<Shared>, path: &Path, main: &str, format: Format) {
                 track.first += track.chunks.len() as u64;
                 track.chunks.clear();
                 track.held = 0;
-            } else if asked.is_none() {
+            } else if asked.as_ref().is_none_or(|hub| !hub::alive(hub)) {
+                // Держатель мог и перезапуститься.
                 asked = hub::ask(path);
             }
         }
@@ -439,6 +456,12 @@ fn read_route(path: &Path, main: &str) -> (Vec<Output>, u64, HashMap<String, u64
         outputs.push(Output { device: main.to_owned(), delay: 0 });
     }
     (outputs, route.lag, settled)
+}
+
+/// Пускать ли на колонку музыку Алисы.
+pub fn alice_allowed(path: &Path) -> bool {
+    let route = std::fs::read(path).ok().and_then(|raw| serde_json::from_slice::<Route>(&raw).ok());
+    route.is_none_or(|route| !route.alice_off)
 }
 
 /// Обычное запаздывание Bluetooth-колонки, мс.

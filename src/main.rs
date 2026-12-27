@@ -8,12 +8,13 @@ mod alsa;
 mod bt;
 mod hub;
 mod names;
+mod soloist;
 mod tee;
 mod volume;
 
 use bt::{Bt, Device, Mode};
 use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json, process};
-use names::{Phrase, Pick, pick};
+use names::{Phrase, Pick, Source, pick};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -35,6 +36,7 @@ const NEED_SOURCE: &str = "Сначала включите передачу зв
 
 const ALICE_STAYS: &str = "Музыка, которую включила Алиса, остаётся на Станции. Чтобы и она шла сюда, \
     включите «Музыку Алисы» на этой странице.";
+const ALICE_OFF: &str = "Музыка Алисы отключена голосом. Чтобы вернуть её на колонку, скажите «Джарвис, режим Яндекс».";
 const ALICE_FAILED: &str = "Музыку Алисы на этой Станции перенести не получилось, она остаётся на динамике Станции.";
 
 /// На чём играть. Ядро выводит звук на одну колонку, на все остальные — `tee`.
@@ -95,6 +97,9 @@ struct State {
     station: bool,
     /// Режим, который в последний раз пришёл из настроек. Голосовой действует, пока там не выберут другой.
     chosen: String,
+    /// То же для «Музыки Алисы»: что сказали голосом и что было тогда в настройках.
+    alice: Option<bool>,
+    alice_chosen: Option<bool>,
 }
 
 impl State {
@@ -136,6 +141,8 @@ struct App {
     alice_failed: Mutex<bool>,
     /// Растёт при каждой перемене настроек или режима: пора пересчитать, куда раздавать звук.
     version: AtomicU64,
+    /// Что-то поменялось, ждать очередной проверки не нужно.
+    hurry: tokio::sync::Notify,
     busy: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -180,9 +187,60 @@ impl App {
         let saved = save(STATE, &json!(*state));
         drop(state);
         self.version.fetch_add(1, Ordering::Relaxed);
+        self.hurry.notify_one();
         if let Err(e) = saved {
             eprintln!("bt-speakers: {STATE}: {e}");
         }
+    }
+
+    /// Переносить ли музыку Алисы: сказанное голосом важнее настройки, пока её не поменяют.
+    fn alice_wanted(&self) -> bool {
+        self.state().alice.unwrap_or(self.settings.read().unwrap().alice_music)
+    }
+
+    /// Музыкой Алисы на колонке пользуются, даже если сейчас переключились на Spotify. Тогда колонку
+    /// по-прежнему держим мы: иначе при возврате её пришлось бы занимать заново.
+    fn alice_used(&self) -> bool {
+        self.settings.read().unwrap().alice_music || self.state().alice == Some(true)
+    }
+
+    /// В настройках сменили «Музыку Алисы».
+    fn choose_alice(&self) {
+        let setting = Some(self.settings.read().unwrap().alice_music);
+        if self.state().alice_chosen != setting {
+            self.remember(|s| (s.alice, s.alice_chosen) = (None, setting));
+        }
+    }
+
+    /// Чья музыка идёт на колонку. Отвечаем сразу, а Spotify переключается в фоне: ему нужны секунды.
+    async fn choose_music(self: &Arc<Self>, source: Source) -> Result<String, String> {
+        let spotify = soloist::installed();
+        self.remember(|s| s.alice = Some(source == Source::Alice));
+        if source != Source::Alice
+            && let Err(e) = alice::pause().await
+        {
+            eprintln!("bt-speakers: пауза у Алисы: {e}");
+        }
+        if spotify && source != Source::Jarvis {
+            tokio::spawn(async move {
+                let done = if source == Source::Spotify { soloist::take_over().await } else { soloist::step_back().await };
+                if let Err(e) = done {
+                    eprintln!("bt-speakers: {e}");
+                }
+            });
+        }
+        Ok(match (source, spotify) {
+            (Source::Spotify, true) => "Переключаю на Spotify. Музыка Яндекса на колонку больше не идёт.",
+            (Source::Spotify, false) => return Err("Музыку Яндекса на колонку больше не вывожу, но Spotify на этой Станции не нашёл.".into()),
+            (Source::Jarvis, _) => "Музыку Яндекса на колонку больше не вывожу.",
+            (Source::Alice, _) if self.connected().await => "Готово, на колонку снова идёт музыка Яндекса. Можно включать.",
+            (Source::Alice, _) => "Готово. Музыка Яндекса пойдёт на колонку, когда вы её подключите.",
+        }
+        .into())
+    }
+
+    async fn connected(&self) -> bool {
+        async { Bt::open().await?.outputs().await }.await.is_ok_and(|list| !list.is_empty())
     }
 
     async fn say(&self, text: &str) {
@@ -420,6 +478,7 @@ impl App {
             Some(Phrase::Model) => json!({"passthrough": true}),
             Some(Phrase::Search) => answer(self.search(Duration::ZERO).await),
             Some(Phrase::Status) => answer(self.status().await),
+            Some(Phrase::Music(source)) => answer(self.choose_music(source).await),
             Some(Phrase::Play { group, station }) => {
                 let play = Play { group, station: station.unwrap_or(self.play().station) };
                 answer(self.switch(play, Duration::ZERO).await)
@@ -451,6 +510,12 @@ impl App {
             "search" => self.search(wait).await,
             "connect" => self.connect(name, false, wait).await,
             "add" => self.connect(name, true, wait).await,
+            "music" => match args["source"].as_str().unwrap_or("") {
+                "alice" => self.choose_music(Source::Alice).await,
+                "spotify" => self.choose_music(Source::Spotify).await,
+                "jarvis" => self.choose_music(Source::Jarvis).await,
+                _ => Err("Нужен источник".into()),
+            },
             "mode" => {
                 let index = Play::TOOL.iter().position(|m| args["mode"] == *m).ok_or("Нужен режим")?;
                 self.switch(Play::ALL[index].1, wait).await
@@ -467,10 +532,12 @@ impl App {
         match (request["action"].as_str().unwrap_or(""), request["step"].as_str().unwrap_or("")) {
             ("status", _) => {
                 let status = self.status().await;
-                let playing = async { Bt::open().await?.outputs().await }.await.is_ok_and(|list| !list.is_empty());
-                let wanted = self.settings.read().unwrap().alice_music;
+                let playing = self.connected().await;
+                let wanted = self.alice_wanted();
+                let by_voice = self.state().alice == Some(false);
                 let more = match playing && matches!(alice::mark(), Ok(Some(_)) | Err(_)) {
                     true if *self.alice_failed.lock().unwrap() => format!(" {ALICE_FAILED}"),
+                    true if !wanted && by_voice => format!(" {ALICE_OFF}"),
                     true if !wanted => format!(" {ALICE_STAYS}"),
                     _ => String::new(),
                 };
@@ -611,6 +678,27 @@ impl App {
         });
     }
 
+    /// «Алиса, переключи музыку на Яндекс Музыку»: сама она не знает, куда идёт её музыка, поэтому слушаем и мы.
+    /// Отвечает на это она, а мы молчим.
+    async fn listen(self: Arc<Self>) {
+        let mut phrases = alice::Phrases::new();
+        loop {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            // Кто музыкой Алисы на колонке не пользуется, тому её журнал читать незачем.
+            if !self.settings.read().unwrap().alice_music && self.state().alice.is_none() {
+                phrases.skip();
+                continue;
+            }
+            for phrase in phrases.next() {
+                if let Some(Phrase::Music(source)) = names::parse(&phrase)
+                    && let Err(e) = self.choose_music(source).await
+                {
+                    eprintln!("bt-speakers: {e}");
+                }
+            }
+        }
+    }
+
     /// Повторяет громкость Станции на внешней колонке. Пишем только при переменах, поэтому
     /// громкость, выставленную кнопками самой колонки, не сбиваем.
     async fn follow(self: Arc<Self>) {
@@ -618,11 +706,12 @@ impl App {
         let mut done: Option<(Vec<(String, u32)>, u8)> = None;
         let mut shared = None;
         let mut hub: Option<std::process::Child> = None;
+        let mut soloist = soloist::leaves_to_alice();
         let (mut tick, mut source, mut alice) = (0u32, false, None);
         // Когда проснётся каждая подключённая колонка. Те, что были до запуска плагина, давно не спят.
         let mut awake: HashMap<(String, u32), u64> = HashMap::new();
         loop {
-            tokio::time::sleep(Duration::from_millis(if done.is_some() { 500 } else { 1000 })).await;
+            let _ = timeout(Duration::from_millis(if done.is_some() { 500 } else { 1000 }), self.hurry.notified()).await;
             let bt = match link.take() {
                 Some(bt) => bt,
                 None => match Bt::open().await {
@@ -641,9 +730,19 @@ impl App {
             let bt = link.insert(bt);
             if tick % 5 == 0 {
                 source = bt::mode() == Mode::Source;
+                // «Алиса, режим Спотифай» и «Алиса, режим Яндекс»: Soloist переключили без нас.
+                let now = soloist::leaves_to_alice();
+                if now != soloist
+                    && let (Some(alice), Some(_)) = (now, soloist)
+                    && alice != self.alice_wanted()
+                    && (!alice || self.state().alice.is_some())
+                {
+                    self.remember(|s| s.alice = Some(alice));
+                }
+                soloist = now;
             }
             // Без внешней колонки звук Алисы не трогаем совсем.
-            if links.is_empty() || !source || !self.settings.read().unwrap().alice_music {
+            if links.is_empty() || !source || !self.alice_used() {
                 alice = None;
             } else if tick % 5 == 0 || alice.is_none() {
                 alice = Some(alice::mark());
@@ -665,7 +764,7 @@ impl App {
             if now != shared {
                 self.share(bt, &awake, source).await;
                 let moved = match &alice {
-                    Some(Ok(Some(mark))) => alsa::enable_alice(mark).await,
+                    Some(Ok(Some(mark))) if self.alice_wanted() => alsa::enable_alice(mark).await,
                     Some(Err(e)) => {
                         alsa::disable_alice().await;
                         Err(e.clone())
@@ -745,6 +844,7 @@ impl App {
             lag: settings.station_delay,
             pid: std::process::id(),
             outputs,
+            alice_off: !self.alice_wanted(),
             settled: links.iter().map(|&(mac, at)| (mac.clone(), at)).collect(),
         })) {
             eprintln!("bt-speakers: {}: {e}", alsa::ROUTE);
@@ -755,6 +855,7 @@ impl App {
     async fn release(&self) {
         self.remember(|s| (s.group, s.station) = (false, false));
         self.settings.write().unwrap().alice_music = false;
+        self.remember(|s| s.alice = Some(false));
         alsa::disable_alice().await;
         let _ = std::fs::remove_file(alsa::ROUTE);
         alsa::disable().await;
@@ -780,8 +881,8 @@ impl Plugin for Speakers {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["status", "search", "connect", "add", "disconnect", "mode"],
-                        "description": "status — что подключено и какие колонки знакомы; search — найти рядом; connect — подключить или переключиться; add — добавить колонку к уже играющим; disconnect — отключить колонку или, без name, вернуть звук на Станцию; mode — сменить режим"
+                        "enum": ["status", "search", "connect", "add", "disconnect", "mode", "music"],
+                        "description": "status — что подключено и какие колонки знакомы; search — найти рядом; connect — подключить или переключиться; add — добавить колонку к уже играющим; disconnect — отключить колонку или, без name, вернуть звук на Станцию; mode — сменить режим; music — выбрать, чья музыка идёт на колонку"
                     },
                     "name": {
                         "type": "string",
@@ -791,6 +892,11 @@ impl Plugin for Speakers {
                         "type": "string",
                         "enum": Play::TOOL,
                         "description": "Для mode: speaker — играет только одна Bluetooth-колонка; speaker_and_station — она и сама Станция; group — все знакомые Bluetooth-колонки вместе; group_and_station — они и Станция"
+                    },
+                    "source": {
+                        "type": "string",
+                        "enum": ["alice", "spotify", "jarvis"],
+                        "description": "Для music: spotify — полностью перейти на Spotify, музыка Алисы замолкает («переключи музыку на Spotify», «режим Спотифай» — без названия песни); alice — вернуться к музыке Алисы, Spotify замолкает («переключи музыку на Яндекс Музыку», «режим Яндекс»); jarvis — только отключить музыку Алисы на колонке. Не для просьбы включить песню"
                     }
                 },
                 "required": ["action"]
@@ -801,6 +907,7 @@ impl Plugin for Speakers {
     fn configure(&self, settings: Map<String, Value>) {
         *self.0.settings.write().unwrap() = Settings::read(&settings);
         self.0.version.fetch_add(1, Ordering::Relaxed);
+        self.0.choose_alice();
         self.0.choose_mode(&settings);
     }
 
@@ -849,11 +956,14 @@ async fn serve() -> std::io::Result<()> {
             waking: Mutex::default(),
             alice_failed: Mutex::default(),
             version: AtomicU64::new(0),
+            hurry: tokio::sync::Notify::new(),
             busy: Arc::default(),
         });
+        app.choose_alice();
         app.choose_mode(&init.settings);
         tokio::spawn(app.clone().keep());
         tokio::spawn(app.clone().follow());
+        tokio::spawn(app.clone().listen());
         Ok(Box::new(Speakers(app)))
     })
     .await

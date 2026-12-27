@@ -13,8 +13,38 @@ pub enum Phrase {
     /// Режим: одна колонка или группа, со Станцией или без неё (None — как было).
     Play { group: bool, station: Option<bool> },
     Status,
+    /// Чья музыка идёт на колонку.
+    Music(Source),
     /// Составная просьба («подключи колонку и включи джаз»): пусть разберёт модель.
     Model,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Alice,
+    Spotify,
+    /// Музыка Алисы не идёт на колонку, больше ничего не меняем.
+    Jarvis,
+}
+
+/// «Переключи музыку на Spotify», «музыку на Алису», «режим спотифай», «отключи музыку Алисы».
+/// Алиса — ещё и группа, поэтому «переключись на группу Алиса» не наше.
+fn music(verb: &str, rest: &[&str]) -> Option<Source> {
+    let has = |list: &[&str]| rest.iter().any(|w| list.iter().any(|s| w.starts_with(s)));
+    if has(&["колонк", "групп", "песн", "трек", "альбом", "исполнител", "плейлист", "станци"]) || compound(rest) {
+        return None;
+    }
+    let (alice, spotify) = (has(&["алис"]) || has(&["яндекс"]), has(&["спотиф", "spotify", "спотик"]));
+    match verb {
+        "переключись" | "переключи" | "переключиться" | "перейди" | "вернись" | "верни" | "режим" => match (alice, spotify) {
+            (true, false) => Some(Source::Alice),
+            (false, true) => Some(Source::Spotify),
+            _ => None,
+        },
+        "музыку" | "музыка" if rest.first() == Some(&"на") => music("режим", rest),
+        "отключи" | "выключи" | "убери" if alice && !spotify && has(&["музык"]) => Some(Source::Jarvis),
+        _ => None,
+    }
 }
 
 pub fn norm(text: &str) -> String {
@@ -51,6 +81,9 @@ pub fn parse(text: &str) -> Option<Phrase> {
     }
     if (verb == "режим" || rest.first() == Some(&"режим")) && (noun || words.iter().any(|w| w.starts_with("групп"))) {
         return play(&words);
+    }
+    if let Some(source) = music(verb, rest) {
+        return Some(Phrase::Music(source));
     }
     match verb {
         "найди" | "поищи" | "ищи" | "покажи" if noun && (bt || has(&["рядом", "поблизости", "новую", "новые"])) => {
@@ -306,6 +339,24 @@ mod tests {
             ("подключи блютуз колонку и включи джаз", Some(Phrase::Model)),
         ] {
             assert_eq!(parse(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn switches_between_alice_and_spotify() {
+        let music = |text| match parse(text) {
+            Some(Phrase::Music(source)) => Some(source),
+            _ => None,
+        };
+        for text in ["переключись на спотифай", "Джарвис, переключи музыку на Spotify", "музыку на спотифай", "переключи музыку на спотифай", "перейди на спотифай", "режим спотифай"] {
+            assert_eq!(music(text), Some(Source::Spotify), "{text}");
+        }
+        for text in ["переключись на алису", "Переключи музыку на Яндекс Музыку", "музыку на яндекс", "музыку на Алису", "режим яндекс", "вернись на Алису", "верни музыку Алисы", "режим алиса", "переключись на яндекс музыку"] {
+            assert_eq!(music(text), Some(Source::Alice), "{text}");
+        }
+        assert_eq!(music("отключи музыку Алисы"), Some(Source::Jarvis));
+        for text in ["переключись на группу алиса", "включи алису", "включи спотифай", "включи музыку алисы", "переключись на колонку алиса", "отключи алису", "переключи трек", "переключи музыку", "переключи музыку на следующую", "музыку на колонку"] {
+            assert_eq!(music(text), None, "{text}");
         }
     }
 
