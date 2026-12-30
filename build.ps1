@@ -22,4 +22,7 @@ foreach ($arch in $targets.Keys) {
     [IO.File]::WriteAllText("$stage/plugin.json", $manifest.Replace('"arch": "arm64"', "`"arch`": `"$arch`""))
     Compress-Archive "$stage/plugin.json", "$stage/bt-speakers", icon.svg, LICENSE "dist/jarvis-plugin-$arch.zip" -Force
 }
-Get-ChildItem dist/*.zip | Select-Object Name, Length
+# По этому файлу ядро проверяет архив. Без него плагин не обновится сам.
+$sums = Get-ChildItem dist/*.zip | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())  $($_.Name)`n" }
+[IO.File]::WriteAllText("$PSScriptRoot/dist/SHA256SUMS", -join $sums)
+Get-ChildItem dist | Select-Object Name, Length
